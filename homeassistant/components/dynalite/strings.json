@@ -15,6 +15,22 @@
       }
     }
   },
+  "options": {
+    "error": {
+      "invalid_panels": "Use box numbers 0-255 separated by commas, ranges such as 10-19 are allowed."
+    },
+    "step": {
+      "init": {
+        "data": {
+          "temperature_panels": "Temperature panels"
+        },
+        "data_description": {
+          "temperature_panels": "Box numbers of the panels to read the temperature from, for example 1-6, 10-19, 25-31. Leave empty for none."
+        },
+        "title": "Panel temperature"
+      }
+    }
+  },
   "services": {
     "request_area_preset": {
       "description": "Requests Dynalite to report the preset for an area.",
