@@ -6,13 +6,45 @@ from typing import Any, override
 
 import probatio
 
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.const import CONF_HOST, CONF_PORT
+from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
 
-from .const import DEFAULT_PORT, DOMAIN, LOGGER
+from .bridge import DynaliteConfigEntry
+from .const import CONF_PANEL, CONF_TEMPERATURE, DEFAULT_PORT, DOMAIN, LOGGER
 
 CONNECT_TIMEOUT = 10
+
+CONF_TEMPERATURE_PANELS = "temperature_panels"
+
+
+def parse_box_list(value: str) -> list[int]:
+    """Parse box numbers such as '1-6, 10-19, 25'."""
+    boxes: set[int] = set()
+    for part in value.split(","):
+        if not (part := part.strip()):
+            continue
+        first, _, last = part.partition("-")
+        start = int(first)
+        end = int(last) if last else start
+        if not 0 <= start <= end <= 255:
+            raise ValueError(part)
+        boxes.update(range(start, end + 1))
+    return sorted(boxes)
+
+
+def format_box_list(boxes: list[int]) -> str:
+    """Format box numbers as ranges, such as '1-6, 10-19, 25'."""
+    ranges: list[list[int]] = []
+    for box in sorted(boxes):
+        if ranges and box == ranges[-1][1] + 1:
+            ranges[-1][1] = box
+        else:
+            ranges.append([box, box])
+    return ", ".join(
+        str(start) if start == end else f"{start}-{end}" for start, end in ranges
+    )
 
 
 class DynaliteFlowHandler(ConfigFlow, domain=DOMAIN):
@@ -23,6 +55,13 @@ class DynaliteFlowHandler(ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         """Initialize the Dynalite flow."""
         self.host = None
+
+    @staticmethod
+    @callback
+    @override
+    def async_get_options_flow(config_entry: DynaliteConfigEntry) -> OptionsFlow:
+        """Get the options flow."""
+        return DynaliteOptionsFlow()
 
     @override
     async def async_step_user(
@@ -68,3 +107,46 @@ async def _async_can_connect(host: str, port: int) -> bool:
     with suppress(OSError):
         await writer.wait_closed()
     return True
+
+
+class DynaliteOptionsFlow(OptionsFlow):
+    """Handle the Dynalite options."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Edit the panels to read the temperature from."""
+        errors: dict[str, str] = {}
+        data = self.config_entry.data
+        temperature = data.get(CONF_TEMPERATURE, {})
+        panels = temperature.get(CONF_PANEL, {})
+        if not isinstance(panels, dict):
+            panels = {str(box): {} for box in panels}
+        if user_input is not None:
+            try:
+                boxes = parse_box_list(user_input.get(CONF_TEMPERATURE_PANELS, ""))
+            except ValueError:
+                errors[CONF_TEMPERATURE_PANELS] = "invalid_panels"
+            else:
+                new_panels = {str(box): panels.get(str(box), {}) for box in boxes}
+                self.hass.config_entries.async_update_entry(
+                    self.config_entry,
+                    data={
+                        **data,
+                        CONF_TEMPERATURE: {**temperature, CONF_PANEL: new_panels},
+                    },
+                )
+                return self.async_create_entry(data=dict(self.config_entry.options))
+            suggested = user_input
+        else:
+            suggested = {
+                CONF_TEMPERATURE_PANELS: format_box_list([int(box) for box in panels])
+            }
+        schema = probatio.Schema(
+            {probatio.Optional(CONF_TEMPERATURE_PANELS): cv.string}
+        )
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(schema, suggested),
+            errors=errors,
+        )

@@ -1,5 +1,6 @@
 """Test Dynalite config flow."""
 
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -257,3 +258,105 @@ async def test_user_flow_single_connection(hass: HomeAssistant) -> None:
     mock_connect.return_value[1].close.assert_called_once()
     # Only the entry connected through the library
     mock_setup.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("temperature", "suggested", "user_input", "expected"),
+    [
+        pytest.param(
+            {},
+            "",
+            "1-3, 10, 25-26",
+            {
+                "panel": {
+                    "1": {},
+                    "2": {},
+                    "3": {},
+                    "10": {},
+                    "25": {},
+                    "26": {},
+                }
+            },
+            id="new",
+        ),
+        pytest.param(
+            {"device_code": 128, "panel": {"26": {"name": "Living room"}, "27": {}}},
+            "26-27",
+            "26, 30",
+            {"device_code": 128, "panel": {"26": {"name": "Living room"}, "30": {}}},
+            id="keep_panel_config",
+        ),
+        pytest.param(
+            {"panel": ["5", "6"]},
+            "5-6",
+            "",
+            {"panel": {}},
+            id="clear",
+        ),
+    ],
+)
+async def test_options_flow_temperature_panels(
+    hass: HomeAssistant,
+    temperature: dict[str, Any],
+    suggested: str,
+    user_input: str,
+    expected: dict[str, Any],
+) -> None:
+    """Test the options flow writes the panels to the entry data."""
+    entry = MockConfigEntry(
+        domain=dynalite.DOMAIN,
+        data={CONF_HOST: "1.2.3.4", "temperature": temperature},
+        options={"temperature_areas": [1]},
+    )
+    entry.add_to_hass(hass)
+    with patch(
+        "homeassistant.components.dynalite.bridge.DynaliteDevices.async_setup",
+        return_value=True,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "init"
+        schema_key = next(iter(result["data_schema"].schema))
+        assert schema_key.description == {"suggested_value": suggested}
+
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"temperature_panels": user_input}
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.data == {CONF_HOST: "1.2.3.4", "temperature": expected}
+    assert entry.options == {"temperature_areas": [1]}
+
+
+@pytest.mark.parametrize("user_input", ["abc", "5-2", "1-300", "1-2-3"])
+async def test_options_flow_invalid_panels(
+    hass: HomeAssistant, user_input: str
+) -> None:
+    """Test the options flow rejects an invalid box list."""
+    entry = MockConfigEntry(domain=dynalite.DOMAIN, data={CONF_HOST: "1.2.3.4"})
+    entry.add_to_hass(hass)
+    with patch(
+        "homeassistant.components.dynalite.bridge.DynaliteDevices.async_setup",
+        return_value=True,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"temperature_panels": user_input}
+        )
+        assert result["type"] is FlowResultType.FORM
+        assert result["errors"] == {"temperature_panels": "invalid_panels"}
+
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"temperature_panels": "7"}
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.data == {CONF_HOST: "1.2.3.4", "temperature": {"panel": {"7": {}}}}
