@@ -25,16 +25,20 @@ from .const import (
     CONF_CHANNEL_COVER,
     CONF_CLOSE_PRESET,
     CONF_DEVICE_CLASS,
+    CONF_DEVICE_CODE,
     CONF_DURATION,
     CONF_FADE,
     CONF_LEVEL,
     CONF_NO_DEFAULT,
     CONF_OPEN_PRESET,
+    CONF_PANEL,
     CONF_POLL_TIMER,
     CONF_PRESET,
     CONF_ROOM_OFF,
     CONF_ROOM_ON,
+    CONF_STATE_TYPE,
     CONF_STOP_PRESET,
+    CONF_TEMPERATURE,
     CONF_TEMPLATE,
     CONF_TILT_TIME,
     CONF_TIME_COVER,
@@ -136,6 +140,35 @@ def convert_template(config: dict[str, Any]) -> dict[str, Any]:
     return convert_with_map(config, my_map)
 
 
+def convert_temperature_panel(config: dict[str, Any]) -> dict[str, Any]:
+    """Convert the config for a temperature panel."""
+    my_map = {
+        CONF_NAME: dyn_const.CONF_NAME,
+        CONF_DEVICE_CODE: dyn_const.CONF_DEVICE_CODE,
+        CONF_STATE_TYPE: dyn_const.CONF_STATE_TYPE,
+    }
+    return convert_with_map(config, my_map)
+
+
+def convert_temperature(config: dict[str, Any]) -> dict[str, Any]:
+    """Convert the config for the panel temperature sensors."""
+    my_map = {
+        CONF_DEVICE_CODE: dyn_const.CONF_DEVICE_CODE,
+        CONF_STATE_TYPE: dyn_const.CONF_STATE_TYPE,
+    }
+    result = convert_with_map(config, my_map)
+    if CONF_PANEL in config:
+        panels = config[CONF_PANEL]
+        if isinstance(panels, dict):
+            result[dyn_const.CONF_PANEL] = {
+                panel: convert_temperature_panel(panel_conf)
+                for (panel, panel_conf) in panels.items()
+            }
+        else:
+            result[dyn_const.CONF_PANEL] = list(panels)
+    return result
+
+
 def convert_config(config: Mapping[str, Any]) -> dict[str, Any]:
     """Convert a config dict by replacing component consts with library consts."""
     my_map = {
@@ -165,4 +198,8 @@ def convert_config(config: Mapping[str, Any]) -> dict[str, Any]:
             TEMPLATE_MAP[template]: convert_template(template_conf)
             for (template, template_conf) in config[CONF_TEMPLATE].items()
         }
+    if CONF_TEMPERATURE in config:
+        result[dyn_const.CONF_TEMPERATURE] = convert_temperature(
+            config[CONF_TEMPERATURE]
+        )
     return result

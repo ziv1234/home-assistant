@@ -7,6 +7,7 @@ from typing import Any, override
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
@@ -34,7 +35,7 @@ def async_setup_entry_base(
     bridge.register_add_devices(platform, async_add_entities_platform)
 
 
-class DynaliteBase(RestoreEntity, ABC):
+class DynaliteEntity(Entity):
     """Base class for the Dynalite entities."""
 
     _attr_has_entity_name = True
@@ -70,16 +71,9 @@ class DynaliteBase(RestoreEntity, ABC):
 
     @override
     async def async_added_to_hass(self) -> None:
-        """Handle addition to hass: restore state and register to dispatch."""
-        # register for device specific update
+        """Handle addition to hass: register to dispatch."""
         await super().async_added_to_hass()
-
-        cur_state = await self.async_get_last_state()
-        if cur_state:
-            self.initialize_state(cur_state)
-        else:
-            LOGGER.warning("Restore state not available for %s", self.entity_id)
-
+        # register for device specific update
         self._unsub_dispatchers.append(
             async_dispatcher_connect(
                 self.hass,
@@ -96,13 +90,27 @@ class DynaliteBase(RestoreEntity, ABC):
             )
         )
 
-    @abstractmethod
-    def initialize_state(self, state):
-        """Initialize the state from cache."""
-
     @override
     async def async_will_remove_from_hass(self) -> None:
         """Unregister signal dispatch listeners when being removed."""
         for unsub in self._unsub_dispatchers:
             unsub()
         self._unsub_dispatchers = []
+
+
+class DynaliteBase(DynaliteEntity, RestoreEntity, ABC):
+    """Base class for the Dynalite entities that restore their state."""
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Handle addition to hass: restore state and register to dispatch."""
+        await super().async_added_to_hass()
+        cur_state = await self.async_get_last_state()
+        if cur_state:
+            self.initialize_state(cur_state)
+        else:
+            LOGGER.warning("Restore state not available for %s", self.entity_id)
+
+    @abstractmethod
+    def initialize_state(self, state):
+        """Initialize the state from cache."""
