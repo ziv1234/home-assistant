@@ -13,25 +13,18 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers.selector import (
-    NumberSelector,
-    NumberSelectorConfig,
-    NumberSelectorMode,
-)
 
 from .bridge import DynaliteBridge
-from .const import (
-    CONF_TEMPERATURE_AREAS,
-    CONF_TEMPERATURE_AVERAGE_MINUTES,
-    CONF_TEMPERATURE_NO_POLL,
-    CONF_TEMPERATURE_PANELS,
-    DEFAULT_PORT,
-    DEFAULT_TEMPERATURE_AVERAGE_MINUTES,
-    DOMAIN,
-    LOGGER,
-)
+from .const import CONF_TEMPERATURE_PANELS, DEFAULT_PORT, DOMAIN, LOGGER
 from .convert_config import convert_config
-from .temperature import parse_area_list
+from .temperature import parse_box_list
+
+# Options of the removed per-area temperature sensors, dropped on the next save.
+REMOVED_OPTIONS = (
+    "temperature_areas",
+    "temperature_no_poll",
+    "temperature_average_minutes",
+)
 
 
 class DynaliteFlowHandler(ConfigFlow, domain=DOMAIN):
@@ -47,7 +40,7 @@ class DynaliteFlowHandler(ConfigFlow, domain=DOMAIN):
     @callback
     @override
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
-        """Get the options flow (temperature areas)."""
+        """Get the options flow (temperature panels)."""
         return DynaliteOptionsFlow()
 
     @override
@@ -88,75 +81,35 @@ class DynaliteOptionsFlow(OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Edit the temperature areas, broadcast-only areas and panels."""
+        """Edit the temperature panels."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            areas: list[int] = []
-            no_poll: list[int] = []
-            panels: list[int] = []
             try:
-                areas = parse_area_list(user_input.get(CONF_TEMPERATURE_AREAS, ""))
-            except ValueError:
-                errors[CONF_TEMPERATURE_AREAS] = "invalid_areas"
-            try:
-                no_poll = parse_area_list(user_input.get(CONF_TEMPERATURE_NO_POLL, ""))
-            except ValueError:
-                errors[CONF_TEMPERATURE_NO_POLL] = "invalid_areas"
-            try:
-                panels = parse_area_list(user_input.get(CONF_TEMPERATURE_PANELS, ""))
+                panels = parse_box_list(user_input.get(CONF_TEMPERATURE_PANELS, ""))
             except ValueError:
                 errors[CONF_TEMPERATURE_PANELS] = "invalid_panels"
-            if not errors and not set(no_poll) <= set(areas):
-                errors[CONF_TEMPERATURE_NO_POLL] = "not_subset"
-            minutes = user_input.get(
-                CONF_TEMPERATURE_AVERAGE_MINUTES, DEFAULT_TEMPERATURE_AVERAGE_MINUTES
-            )
-            if (
-                isinstance(minutes, float) and minutes.is_integer()
-            ):  # number selectors may send 5.0
-                minutes = int(minutes)
-            if not isinstance(minutes, int) or not 0 <= minutes <= 60:
-                errors[CONF_TEMPERATURE_AVERAGE_MINUTES] = "invalid_minutes"
-            if not errors:
+            else:
+                options = {
+                    key: value
+                    for key, value in self.config_entry.options.items()
+                    if key not in REMOVED_OPTIONS
+                }
                 return self.async_create_entry(
-                    data={
-                        **self.config_entry.options,
-                        CONF_TEMPERATURE_AREAS: areas,
-                        CONF_TEMPERATURE_NO_POLL: no_poll,
-                        CONF_TEMPERATURE_AVERAGE_MINUTES: minutes,
-                        CONF_TEMPERATURE_PANELS: panels,
-                    }
+                    data={**options, CONF_TEMPERATURE_PANELS: panels}
                 )
             suggested = user_input
         else:
-            options = self.config_entry.options
             suggested = {
-                key: ", ".join(str(area) for area in options.get(key, []))
-                for key in (
-                    CONF_TEMPERATURE_AREAS,
-                    CONF_TEMPERATURE_NO_POLL,
-                    CONF_TEMPERATURE_PANELS,
+                CONF_TEMPERATURE_PANELS: ", ".join(
+                    str(box)
+                    for box in self.config_entry.options.get(
+                        CONF_TEMPERATURE_PANELS, []
+                    )
                 )
             }
-            suggested[CONF_TEMPERATURE_AVERAGE_MINUTES] = options.get(
-                CONF_TEMPERATURE_AVERAGE_MINUTES, DEFAULT_TEMPERATURE_AVERAGE_MINUTES
-            )
-        # Suggested values (not defaults) so a field can be cleared.
+        # Suggested values (not defaults) so the field can be cleared.
         schema = probatio.Schema(
-            {
-                probatio.Optional(CONF_TEMPERATURE_AREAS): cv.string,
-                probatio.Optional(CONF_TEMPERATURE_NO_POLL): cv.string,
-                probatio.Optional(CONF_TEMPERATURE_AVERAGE_MINUTES): NumberSelector(
-                    NumberSelectorConfig(
-                        min=0,
-                        max=60,
-                        step=1,
-                        mode=NumberSelectorMode.BOX,
-                        unit_of_measurement="min",
-                    )
-                ),
-                probatio.Optional(CONF_TEMPERATURE_PANELS): cv.string,
-            }
+            {probatio.Optional(CONF_TEMPERATURE_PANELS): cv.string}
         )
         return self.async_show_form(
             step_id="init",
