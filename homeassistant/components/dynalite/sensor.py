@@ -1,6 +1,7 @@
 """Room temperature sensors for Dynalite areas (home-only spike)."""
 
-from typing import override
+from datetime import timedelta
+from typing import Any, override
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -18,9 +19,11 @@ from .bridge import DynaliteBridge, DynaliteConfigEntry
 from .const import (
     CONF_AREA,
     CONF_TEMPERATURE_AREAS,
+    CONF_TEMPERATURE_AVERAGE_MINUTES,
     CONF_TEMPERATURE_NO_POLL,
     CONF_TEMPLATE,
     CONF_TIME_COVER,
+    DEFAULT_TEMPERATURE_AVERAGE_MINUTES,
     DOMAIN,
     LOGGER,
 )
@@ -30,6 +33,17 @@ from .temperature import TemperatureManager
 def configured_temperature_areas(entry: DynaliteConfigEntry) -> list[int]:
     """Return the areas the user marked as having a temperature sensor."""
     return sorted({int(area) for area in entry.options.get(CONF_TEMPERATURE_AREAS, [])})
+
+
+def average_window(entry: DynaliteConfigEntry) -> timedelta:
+    """Return the averaging window (0 = latest reading wins)."""
+    return timedelta(
+        minutes=int(
+            entry.options.get(
+                CONF_TEMPERATURE_AVERAGE_MINUTES, DEFAULT_TEMPERATURE_AVERAGE_MINUTES
+            )
+        )
+    )
 
 
 def broadcast_only_areas(entry: DynaliteConfigEntry) -> list[int]:
@@ -74,6 +88,7 @@ async def async_setup_entry(
         bridge,
         configured_temperature_areas(config_entry),
         broadcast_only_areas(config_entry),
+        average_window(config_entry),
     )
     entities: dict[int, DynaliteTemperatureSensor] = {}
 
@@ -95,6 +110,9 @@ async def async_setup_entry(
         areas = configured_temperature_areas(entry)
         no_poll = broadcast_only_areas(entry)
         polled = [area for area in areas if area not in no_poll]
+        if (window := average_window(entry)) != manager.average_window:
+            LOGGER.debug("Temperature averaging window %s", window)
+            manager.async_set_average_window(window)
         if areas == manager.areas and polled == manager.polled_areas:
             return
         LOGGER.debug("Temperature areas %s, polled %s", areas, polled)
@@ -145,8 +163,14 @@ class DynaliteTemperatureSensor(SensorEntity):
     @property
     @override
     def native_value(self) -> float | None:
-        """Return the latest reported room temperature."""
+        """Return the mean of the readings in the window (or the latest)."""
         return self._manager.values.get(self.area)
+
+    @property
+    @override
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose how many readings are in the averaging window."""
+        return {"samples": self._manager.samples.get(self.area, 0)}
 
     @property
     @override

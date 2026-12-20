@@ -13,12 +13,19 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+)
 
 from .bridge import DynaliteBridge
 from .const import (
     CONF_TEMPERATURE_AREAS,
+    CONF_TEMPERATURE_AVERAGE_MINUTES,
     CONF_TEMPERATURE_NO_POLL,
     DEFAULT_PORT,
+    DEFAULT_TEMPERATURE_AVERAGE_MINUTES,
     DOMAIN,
     LOGGER,
 )
@@ -95,12 +102,22 @@ class DynaliteOptionsFlow(OptionsFlow):
                 errors[CONF_TEMPERATURE_NO_POLL] = "invalid_areas"
             if not errors and not set(no_poll) <= set(areas):
                 errors[CONF_TEMPERATURE_NO_POLL] = "not_subset"
+            minutes = user_input.get(
+                CONF_TEMPERATURE_AVERAGE_MINUTES, DEFAULT_TEMPERATURE_AVERAGE_MINUTES
+            )
+            if (
+                isinstance(minutes, float) and minutes.is_integer()
+            ):  # number selectors may send 5.0
+                minutes = int(minutes)
+            if not isinstance(minutes, int) or not 0 <= minutes <= 60:
+                errors[CONF_TEMPERATURE_AVERAGE_MINUTES] = "invalid_minutes"
             if not errors:
                 return self.async_create_entry(
                     data={
                         **self.config_entry.options,
                         CONF_TEMPERATURE_AREAS: areas,
                         CONF_TEMPERATURE_NO_POLL: no_poll,
+                        CONF_TEMPERATURE_AVERAGE_MINUTES: minutes,
                     }
                 )
             suggested = user_input
@@ -110,11 +127,23 @@ class DynaliteOptionsFlow(OptionsFlow):
                 key: ", ".join(str(area) for area in options.get(key, []))
                 for key in (CONF_TEMPERATURE_AREAS, CONF_TEMPERATURE_NO_POLL)
             }
+            suggested[CONF_TEMPERATURE_AVERAGE_MINUTES] = options.get(
+                CONF_TEMPERATURE_AVERAGE_MINUTES, DEFAULT_TEMPERATURE_AVERAGE_MINUTES
+            )
         # Suggested values (not defaults) so a field can be cleared.
         schema = probatio.Schema(
             {
                 probatio.Optional(CONF_TEMPERATURE_AREAS): cv.string,
                 probatio.Optional(CONF_TEMPERATURE_NO_POLL): cv.string,
+                probatio.Optional(CONF_TEMPERATURE_AVERAGE_MINUTES): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0,
+                        max=60,
+                        step=1,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="min",
+                    )
+                ),
             }
         )
         return self.async_show_form(

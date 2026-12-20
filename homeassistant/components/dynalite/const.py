@@ -33,6 +33,8 @@ CONF_STOP_PRESET = "stop"
 CONF_TEMPLATE = "template"
 CONF_TEMPERATURE_AREAS = "temperature_areas"
 CONF_TEMPERATURE_NO_POLL = "temperature_no_poll"
+CONF_TEMPERATURE_AVERAGE_MINUTES = "temperature_average_minutes"
+DEFAULT_TEMPERATURE_AVERAGE_MINUTES = 5
 CONF_TILT_TIME = "tilt"
 CONF_TIME_COVER = "time_cover"
 

@@ -18,16 +18,19 @@
   "options": {
     "error": {
       "invalid_areas": "Use area numbers 1-255 separated by commas; ranges like 62-66 are allowed.",
+      "invalid_minutes": "Enter a whole number of minutes from 0 to 60.",
       "not_subset": "Every broadcast-only area must also be listed under temperature areas."
     },
     "step": {
       "init": {
         "data": {
           "temperature_areas": "Temperature areas",
+          "temperature_average_minutes": "Averaging window",
           "temperature_no_poll": "Broadcast-only areas (not polled)"
         },
         "data_description": {
           "temperature_areas": "Areas whose panels report room temperature, for example 1, 62-66, 69, 70. Leave empty for none.",
+          "temperature_average_minutes": "Average every reading of an area from the last this-many minutes (several panels can share an area). 0 shows the latest reading.",
           "temperature_no_poll": "Areas from the list above whose panels broadcast on their own, so they are never polled. Leave empty to poll every area."
         },
         "title": "Dynalite room temperature"

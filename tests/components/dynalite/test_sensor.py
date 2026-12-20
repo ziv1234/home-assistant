@@ -14,6 +14,7 @@ from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 from homeassistant.components import dynalite
 from homeassistant.components.dynalite.const import (
     CONF_TEMPERATURE_AREAS,
+    CONF_TEMPERATURE_AVERAGE_MINUTES,
     CONF_TEMPERATURE_NO_POLL,
 )
 from homeassistant.components.dynalite.temperature import (
@@ -35,7 +36,7 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 HOST = "1.2.3.4"
@@ -109,6 +110,7 @@ async def setup_entry(
     areas: list[int],
     data: dict | None = None,
     no_poll: list[int] | None = None,
+    average_minutes: int = 0,
 ) -> tuple[MockConfigEntry, Mock, Mock]:
     """Set up an entry with a mocked library; return entry, devices, notify func."""
     entry = MockConfigEntry(
@@ -117,6 +119,7 @@ async def setup_entry(
         options={
             CONF_TEMPERATURE_AREAS: areas,
             CONF_TEMPERATURE_NO_POLL: no_poll or [],
+            CONF_TEMPERATURE_AVERAGE_MINUTES: average_minutes,
         },
     )
     entry.add_to_hass(hass)
@@ -409,7 +412,7 @@ async def test_options_flow_validation(
 
 
 async def test_options_flow_saves_no_poll(hass: HomeAssistant) -> None:
-    """A valid subset is stored; an omitted field means poll everything."""
+    """A valid subset is stored; omitted fields fall back to their defaults."""
     entry, _, _ = await setup_entry(hass, [1])
     result = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(
@@ -427,4 +430,106 @@ async def test_options_flow_saves_no_poll(hass: HomeAssistant) -> None:
     assert entry.options == {
         CONF_TEMPERATURE_AREAS: [69, 70],
         CONF_TEMPERATURE_NO_POLL: [],
+        CONF_TEMPERATURE_AVERAGE_MINUTES: 5,
     }
+
+
+AREA_1 = "sensor.area_1_temperature"
+
+
+async def test_average_within_window(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Readings from panels sharing an area are averaged over the window."""
+    _, _, notify = await setup_entry(hass, [1], no_poll=[1], average_minutes=5)
+    for whole, hundredths in ((21, 0), (22, 0), (22, 50)):
+        send_packet(notify, report(1, whole, hundredths))
+        freezer.tick(timedelta(seconds=40))
+    await hass.async_block_till_done()
+    state = hass.states.get(AREA_1)
+    assert state.state == "21.83"  # (21 + 22 + 22.5) / 3, rounded to 2
+    assert state.attributes["samples"] == 3
+
+
+async def test_old_reading_expires(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Old readings drop out on arrival of a new one and on the timer."""
+    _, _, notify = await setup_entry(hass, [1], no_poll=[1], average_minutes=5)
+    send_packet(notify, report(1, 20, 0))
+    await tick(hass, freezer, 4 * 60)
+    send_packet(notify, report(1, 24, 0))
+    await hass.async_block_till_done()
+    assert hass.states.get(AREA_1).state == "22.0"
+
+    # 20.0 is now over 5 min old: dropped when the next reading arrives
+    await tick(hass, freezer, 90)
+    assert hass.states.get(AREA_1).attributes["samples"] == 1
+    send_packet(notify, report(1, 23, 0))
+    await hass.async_block_till_done()
+    state = hass.states.get(AREA_1)
+    assert state.state == "23.5"
+    assert state.attributes["samples"] == 2
+
+    # nothing new: the timer expires the rest, the last value is kept
+    await tick(hass, freezer, 6 * 60)
+    state = hass.states.get(AREA_1)
+    assert state.state == "23.5"
+    assert state.attributes["samples"] == 0
+
+
+async def test_zero_window_latest_wins(hass: HomeAssistant) -> None:
+    """A window of 0 minutes shows the latest reading."""
+    _, _, notify = await setup_entry(hass, [1], no_poll=[1], average_minutes=0)
+    send_packet(notify, report(1, 20, 0))
+    send_packet(notify, report(1, 24, 0))
+    await hass.async_block_till_done()
+    state = hass.states.get(AREA_1)
+    assert state.state == "24.0"
+    assert state.attributes["samples"] == 1
+
+
+async def test_window_change_applies_live(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Switching from latest-wins to a window starts averaging new readings."""
+    entry, _, notify = await setup_entry(hass, [1], no_poll=[1])
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_TEMPERATURE_AVERAGE_MINUTES: 5}
+    )
+    await hass.async_block_till_done()
+    send_packet(notify, report(1, 20, 0))
+    send_packet(notify, report(1, 21, 0))
+    await hass.async_block_till_done()
+    assert hass.states.get(AREA_1).state == "20.5"
+    assert hass.states.get(AREA_1).attributes["samples"] == 2
+
+
+async def test_options_flow_average_minutes(hass: HomeAssistant) -> None:
+    """The window defaults to 5, is stored as an int and must be 0-60."""
+    entry, _, _ = await setup_entry(hass, [1])
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_TEMPERATURE_AREAS: "1"}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_TEMPERATURE_AVERAGE_MINUTES] == 5
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_TEMPERATURE_AREAS: "1", CONF_TEMPERATURE_AVERAGE_MINUTES: 2.5},
+    )
+    assert result["errors"] == {CONF_TEMPERATURE_AVERAGE_MINUTES: "invalid_minutes"}
+    with pytest.raises(InvalidData):
+        await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {CONF_TEMPERATURE_AREAS: "1", CONF_TEMPERATURE_AVERAGE_MINUTES: 61},
+        )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_TEMPERATURE_AREAS: "1", CONF_TEMPERATURE_AVERAGE_MINUTES: 0.0},
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_TEMPERATURE_AVERAGE_MINUTES] == 0
+    assert isinstance(entry.options[CONF_TEMPERATURE_AVERAGE_MINUTES], int)

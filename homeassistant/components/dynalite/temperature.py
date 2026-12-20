@@ -12,15 +12,17 @@ Protocol (confirmed on the bus):
   bit 7 of <whole> is the sign.
 """
 
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from dynalite_devices_lib import DynetPacket
 
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.util import dt as dt_util
 
 from .bridge import DynaliteBridge
 from .const import ATTR_HOST, ATTR_PACKET, LOGGER
@@ -36,6 +38,9 @@ JOIN = 0xFF
 # more than one request per MIN_REQUEST_GAP across all areas.
 POLL_PERIOD = timedelta(seconds=60)
 MIN_REQUEST_GAP = timedelta(seconds=3)
+
+# How often the averaging window is re-evaluated so lone readings expire.
+EXPIRY_CHECK_INTERVAL = timedelta(seconds=30)
 
 EVENT_DYNALITE_PACKET = "dynalite_packet"
 
@@ -108,13 +113,19 @@ class TemperatureManager:
         bridge: DynaliteBridge,
         areas: Iterable[int],
         no_poll: Iterable[int] = (),
+        average_window: timedelta = timedelta(0),
     ) -> None:
         """Initialize the manager."""
         self.hass = hass
         self.bridge = bridge
         self.areas: list[int] = sorted(set(areas))
         self.polled_areas: list[int] = self._polled(no_poll)
+        self.average_window = average_window
         self.values: dict[int, float] = {}
+        # number of readings currently in the averaging window, per area
+        self.samples: dict[int, int] = {}
+        self._readings: dict[int, deque[tuple[datetime, float]]] = {}
+        self._unsub_expiry: CALLBACK_TYPE | None = None
         self._listeners: dict[int, Callable[[], None]] = {}
         self._next_index = 0
         self._unsub_event: CALLBACK_TYPE | None = None
@@ -138,6 +149,7 @@ class TemperatureManager:
             EVENT_DYNALITE_PACKET, self._handle_packet_event
         )
         self._restart_timer()
+        self._restart_expiry_timer()
 
     @callback
     def async_stop(self) -> None:
@@ -148,6 +160,58 @@ class TemperatureManager:
         if self._unsub_timer:
             self._unsub_timer()
             self._unsub_timer = None
+        if self._unsub_expiry:
+            self._unsub_expiry()
+            self._unsub_expiry = None
+
+    @callback
+    def async_set_average_window(self, window: timedelta) -> None:
+        """Change the averaging window; readings already held are re-evaluated."""
+        self.average_window = window
+        if self._unsub_event:  # running
+            self._restart_expiry_timer()
+        for area in self.areas:
+            self._recompute(area)
+
+    def _restart_expiry_timer(self) -> None:
+        if self._unsub_expiry:
+            self._unsub_expiry()
+            self._unsub_expiry = None
+        if self.average_window:
+            self._unsub_expiry = async_track_time_interval(
+                self.hass,
+                self._async_expire,
+                EXPIRY_CHECK_INTERVAL,
+                name="dynalite temperature expiry",
+            )
+
+    @callback
+    def _async_expire(self, _now: Any = None) -> None:
+        for area in self.areas:
+            self._recompute(area)
+
+    def _recompute(self, area: int, force_notify: bool = False) -> None:
+        """Drop expired readings, update mean and sample count, notify on change."""
+        readings = self._readings.get(area)
+        if readings is None:
+            return
+        if self.average_window:
+            cutoff = dt_util.utcnow() - self.average_window
+            while readings and readings[0][0] < cutoff:
+                readings.popleft()
+        else:
+            while len(readings) > 1:
+                readings.popleft()
+        old = (self.values.get(area), self.samples.get(area))
+        self.samples[area] = len(readings)
+        if readings:
+            self.values[area] = round(
+                sum(value for _, value in readings) / len(readings), 2
+            )
+        # With no readings left the last value is kept (not unavailable).
+        changed = (self.values.get(area), self.samples[area]) != old
+        if (changed or force_notify) and (listener := self._listeners.get(area)):
+            listener()
 
     @callback
     def async_set_areas(
@@ -156,9 +220,10 @@ class TemperatureManager:
         """Change the configured and polled areas."""
         self.areas = sorted(set(areas))
         self.polled_areas = self._polled(no_poll)
-        for area in list(self.values):
-            if area not in self.areas:
-                del self.values[area]
+        for store in (self.values, self.samples, self._readings):
+            for area in list(store):
+                if area not in self.areas:
+                    del store[area]
         self._next_index = 0
         if self._unsub_event:  # running
             self._restart_timer()
@@ -225,6 +290,7 @@ class TemperatureManager:
             )
             return
         LOGGER.debug("Area %s room temperature %.2f", report.area, report.value)
-        self.values[report.area] = report.value
-        if listener := self._listeners.get(report.area):
-            listener()
+        self._readings.setdefault(report.area, deque()).append(
+            (dt_util.utcnow(), report.value)
+        )
+        self._recompute(report.area, force_notify=True)
