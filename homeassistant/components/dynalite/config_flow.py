@@ -24,6 +24,7 @@ from .const import (
     CONF_TEMPERATURE_AREAS,
     CONF_TEMPERATURE_AVERAGE_MINUTES,
     CONF_TEMPERATURE_NO_POLL,
+    CONF_TEMPERATURE_PANELS,
     DEFAULT_PORT,
     DEFAULT_TEMPERATURE_AVERAGE_MINUTES,
     DOMAIN,
@@ -87,11 +88,12 @@ class DynaliteOptionsFlow(OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Edit the temperature areas and which of them are broadcast-only."""
+        """Edit the temperature areas, broadcast-only areas and panels."""
         errors: dict[str, str] = {}
         if user_input is not None:
             areas: list[int] = []
             no_poll: list[int] = []
+            panels: list[int] = []
             try:
                 areas = parse_area_list(user_input.get(CONF_TEMPERATURE_AREAS, ""))
             except ValueError:
@@ -100,6 +102,10 @@ class DynaliteOptionsFlow(OptionsFlow):
                 no_poll = parse_area_list(user_input.get(CONF_TEMPERATURE_NO_POLL, ""))
             except ValueError:
                 errors[CONF_TEMPERATURE_NO_POLL] = "invalid_areas"
+            try:
+                panels = parse_area_list(user_input.get(CONF_TEMPERATURE_PANELS, ""))
+            except ValueError:
+                errors[CONF_TEMPERATURE_PANELS] = "invalid_panels"
             if not errors and not set(no_poll) <= set(areas):
                 errors[CONF_TEMPERATURE_NO_POLL] = "not_subset"
             minutes = user_input.get(
@@ -118,6 +124,7 @@ class DynaliteOptionsFlow(OptionsFlow):
                         CONF_TEMPERATURE_AREAS: areas,
                         CONF_TEMPERATURE_NO_POLL: no_poll,
                         CONF_TEMPERATURE_AVERAGE_MINUTES: minutes,
+                        CONF_TEMPERATURE_PANELS: panels,
                     }
                 )
             suggested = user_input
@@ -125,7 +132,11 @@ class DynaliteOptionsFlow(OptionsFlow):
             options = self.config_entry.options
             suggested = {
                 key: ", ".join(str(area) for area in options.get(key, []))
-                for key in (CONF_TEMPERATURE_AREAS, CONF_TEMPERATURE_NO_POLL)
+                for key in (
+                    CONF_TEMPERATURE_AREAS,
+                    CONF_TEMPERATURE_NO_POLL,
+                    CONF_TEMPERATURE_PANELS,
+                )
             }
             suggested[CONF_TEMPERATURE_AVERAGE_MINUTES] = options.get(
                 CONF_TEMPERATURE_AVERAGE_MINUTES, DEFAULT_TEMPERATURE_AVERAGE_MINUTES
@@ -144,6 +155,7 @@ class DynaliteOptionsFlow(OptionsFlow):
                         unit_of_measurement="min",
                     )
                 ),
+                probatio.Optional(CONF_TEMPERATURE_PANELS): cv.string,
             }
         )
         return self.async_show_form(

@@ -1,4 +1,4 @@
-"""Room temperature sensors for Dynalite areas (home-only spike)."""
+"""Temperature sensors for Dynalite areas and panels (home-only spike)."""
 
 from datetime import timedelta
 from typing import Any, override
@@ -21,18 +21,24 @@ from .const import (
     CONF_TEMPERATURE_AREAS,
     CONF_TEMPERATURE_AVERAGE_MINUTES,
     CONF_TEMPERATURE_NO_POLL,
+    CONF_TEMPERATURE_PANELS,
     CONF_TEMPLATE,
     CONF_TIME_COVER,
     DEFAULT_TEMPERATURE_AVERAGE_MINUTES,
     DOMAIN,
     LOGGER,
 )
-from .temperature import TemperatureManager
+from .temperature import PANEL_DEVICE_CODE, TemperatureManager
 
 
 def configured_temperature_areas(entry: DynaliteConfigEntry) -> list[int]:
     """Return the areas the user marked as having a temperature sensor."""
     return sorted({int(area) for area in entry.options.get(CONF_TEMPERATURE_AREAS, [])})
+
+
+def configured_temperature_panels(entry: DynaliteConfigEntry) -> list[int]:
+    """Return the panel boxes to read their own temperature from."""
+    return sorted({int(box) for box in entry.options.get(CONF_TEMPERATURE_PANELS, [])})
 
 
 def average_window(entry: DynaliteConfigEntry) -> timedelta:
@@ -89,8 +95,10 @@ async def async_setup_entry(
         configured_temperature_areas(config_entry),
         broadcast_only_areas(config_entry),
         average_window(config_entry),
+        configured_temperature_panels(config_entry),
     )
     entities: dict[int, DynaliteTemperatureSensor] = {}
+    panel_entities: dict[int, DynalitePanelTemperatureSensor] = {}
 
     @callback
     def add_areas(areas: list[int]) -> None:
@@ -106,27 +114,49 @@ async def async_setup_entry(
         if new:
             async_add_entities(new)
 
+    @callback
+    def add_panels(panels: list[int]) -> None:
+        new = [
+            DynalitePanelTemperatureSensor(bridge, manager, box)
+            for box in panels
+            if box not in panel_entities
+        ]
+        for entity in new:
+            panel_entities[entity.box] = entity
+        if new:
+            async_add_entities(new)
+
+    async def remove_entity(hass: HomeAssistant, entity: SensorEntity) -> None:
+        ent_reg = er.async_get(hass)
+        if entity.entity_id and ent_reg.async_get(entity.entity_id):
+            ent_reg.async_remove(entity.entity_id)
+        else:
+            await entity.async_remove()
+
     async def options_updated(hass: HomeAssistant, entry: DynaliteConfigEntry) -> None:
         areas = configured_temperature_areas(entry)
         no_poll = broadcast_only_areas(entry)
         polled = [area for area in areas if area not in no_poll]
+        panels = configured_temperature_panels(entry)
         if (window := average_window(entry)) != manager.average_window:
             LOGGER.debug("Temperature averaging window %s", window)
             manager.async_set_average_window(window)
+        if panels != manager.panels:
+            LOGGER.debug("Temperature panels %s", panels)
+            manager.async_set_panels(panels)
+            for box in [box for box in panel_entities if box not in panels]:
+                await remove_entity(hass, panel_entities.pop(box))
+            add_panels(panels)
         if areas == manager.areas and polled == manager.polled_areas:
             return
         LOGGER.debug("Temperature areas %s, polled %s", areas, polled)
         manager.async_set_areas(areas, no_poll)
-        ent_reg = er.async_get(hass)
         for area in [area for area in entities if area not in areas]:
-            entity = entities.pop(area)
-            if entity.entity_id and ent_reg.async_get(entity.entity_id):
-                ent_reg.async_remove(entity.entity_id)
-            else:
-                await entity.async_remove()
+            await remove_entity(hass, entities.pop(area))
         add_areas(areas)
 
     add_areas(manager.areas)
+    add_panels(manager.panels)
     manager.async_start()
     config_entry.async_on_unload(manager.async_stop)
     config_entry.async_on_unload(config_entry.add_update_listener(options_updated))
@@ -184,6 +214,67 @@ class DynaliteTemperatureSensor(SensorEntity):
         await super().async_added_to_hass()
         self.async_on_remove(
             self._manager.async_add_listener(self.area, self.async_write_ha_state)
+        )
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                self._bridge.update_signal(),
+                self.async_write_ha_state,
+            )
+        )
+
+
+class DynalitePanelTemperatureSensor(SensorEntity):
+    """Temperature measured by one Dynalite wall panel, read by its box number.
+
+    Unlike the area sensor this is one physical panel, so the latest reply
+    is shown as is (no averaging).
+    """
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_suggested_display_precision = 1
+    _attr_should_poll = False
+
+    def __init__(
+        self, bridge: DynaliteBridge, manager: TemperatureManager, box: int
+    ) -> None:
+        """Initialize the sensor."""
+        self._bridge = bridge
+        self._manager = manager
+        self.box = box
+        device_id = f"dynalite_device_{PANEL_DEVICE_CODE:02x}_{box}"
+        self._attr_unique_id = f"{device_id}_temperature"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, device_id)},
+            manufacturer="Dynalite",
+            name=f"Panel {box}",
+        )
+        self._attr_extra_state_attributes = {
+            "box": box,
+            "device_code": PANEL_DEVICE_CODE,
+        }
+
+    @property
+    @override
+    def native_value(self) -> float | None:
+        """Return the latest reading from the panel."""
+        return self._manager.panel_values.get(self.box)
+
+    @property
+    @override
+    def available(self) -> bool:
+        """Available while the gateway connection is up."""
+        return bool(self._bridge.dynalite_devices.connected)
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Register for panel replies and connection changes."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            self._manager.async_add_panel_listener(self.box, self.async_write_ha_state)
         )
         self.async_on_remove(
             async_dispatcher_connect(

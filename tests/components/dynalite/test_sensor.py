@@ -1,6 +1,7 @@
 """Test Dynalite room temperature sensors (home-only spike)."""
 
 from datetime import timedelta
+from itertools import pairwise
 from unittest.mock import AsyncMock, Mock, patch
 
 from dynalite_devices_lib.dynalite_devices import (
@@ -16,13 +17,17 @@ from homeassistant.components.dynalite.const import (
     CONF_TEMPERATURE_AREAS,
     CONF_TEMPERATURE_AVERAGE_MINUTES,
     CONF_TEMPERATURE_NO_POLL,
+    CONF_TEMPERATURE_PANELS,
 )
 from homeassistant.components.dynalite.temperature import (
     MIN_REQUEST_GAP,
+    PanelTemperatureReport,
     TemperatureReport,
     checksum,
+    decode_panel_temperature,
     decode_temperature,
     parse_area_list,
+    request_panel_temperature_packet,
     request_temperature_packet,
 )
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
@@ -111,6 +116,7 @@ async def setup_entry(
     data: dict | None = None,
     no_poll: list[int] | None = None,
     average_minutes: int = 0,
+    panels: list[int] | None = None,
 ) -> tuple[MockConfigEntry, Mock, Mock]:
     """Set up an entry with a mocked library; return entry, devices, notify func."""
     entry = MockConfigEntry(
@@ -120,6 +126,7 @@ async def setup_entry(
             CONF_TEMPERATURE_AREAS: areas,
             CONF_TEMPERATURE_NO_POLL: no_poll or [],
             CONF_TEMPERATURE_AVERAGE_MINUTES: average_minutes,
+            CONF_TEMPERATURE_PANELS: panels or [],
         },
     )
     entry.add_to_hass(hass)
@@ -431,6 +438,7 @@ async def test_options_flow_saves_no_poll(hass: HomeAssistant) -> None:
         CONF_TEMPERATURE_AREAS: [69, 70],
         CONF_TEMPERATURE_NO_POLL: [],
         CONF_TEMPERATURE_AVERAGE_MINUTES: 5,
+        CONF_TEMPERATURE_PANELS: [],
     }
 
 
@@ -533,3 +541,274 @@ async def test_options_flow_average_minutes(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_TEMPERATURE_AVERAGE_MINUTES] == 0
     assert isinstance(entry.options[CONF_TEMPERATURE_AVERAGE_MINUTES], int)
+
+
+def panel_reply(
+    box: int, whole: int, hundredths: int, device_code: int = 0xFD
+) -> list[int]:
+    """Build a raw panel physical-state temperature reply."""
+    msg = [0x5C, device_code, box, 0xB8, 0x12, whole, hundredths]
+    return [*msg, checksum(msg)]
+
+
+def test_panel_request_packet() -> None:
+    """The panel request matches the bytes verified live (box 26)."""
+    assert request_panel_temperature_packet(26).raw_msg == [
+        0x5C,
+        0xFD,
+        0x1A,
+        0xB7,
+        0x12,
+        0x00,
+        0x00,
+        0xC4,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("whole", "hundredths", "expected"),
+    [
+        (21, 43, 21.43),
+        (18, 5, 18.05),
+        (0, 0, 0.0),
+        (0x82, 25, -2.25),  # bit 7 = negative
+        (0x80, 50, -0.5),
+        (0xFF, 99, -127.99),
+    ],
+)
+def test_decode_panel_temperature(whole: int, hundredths: int, expected: float) -> None:
+    """Decode panel temperatures, including negatives."""
+    assert decode_panel_temperature(
+        panel_reply(26, whole, hundredths)
+    ) == PanelTemperatureReport(box=26, value=expected)
+
+
+def test_decode_panel_rejects_other_packets() -> None:
+    """Invalid hundredths, other types, devices, opcodes and bad sums are ignored."""
+    assert decode_panel_temperature(panel_reply(26, 21, 100)) is None
+    assert decode_panel_temperature(panel_reply(26, 21, 0xFF)) is None
+    assert decode_panel_temperature(panel_reply(26, 21, 0, device_code=0x80)) is None
+    bad_sum = panel_reply(26, 21, 0)
+    bad_sum[7] ^= 1
+    assert decode_panel_temperature(bad_sum) is None
+    assert decode_panel_temperature(panel_reply(26, 21, 0)[:7]) is None
+    other_state = [0x5C, 0xFD, 26, 0xB8, 0x13, 21, 0]
+    assert decode_panel_temperature([*other_state, checksum(other_state)]) is None
+    request = [0x5C, 0xFD, 26, 0xB7, 0x12, 21, 0]
+    assert decode_panel_temperature([*request, checksum(request)]) is None
+    logical = [0x1C, 0xFD, 26, 0xB8, 0x12, 21, 0]
+    assert decode_panel_temperature([*logical, checksum(logical)]) is None
+    # an area report is not a panel reply, and vice versa
+    assert decode_panel_temperature(report(1, 21, 0)) is None
+    assert decode_temperature(panel_reply(26, 21, 0)) is None
+
+
+async def test_panel_sensors_created(
+    hass: HomeAssistant,
+    entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
+) -> None:
+    """Each configured box gets its own sensor next to the area sensors."""
+    await setup_entry(hass, [1], panels=[1, 26])
+    assert sorted(hass.states.async_entity_ids("sensor")) == [
+        "sensor.area_1_temperature",
+        "sensor.panel_1_temperature",
+        "sensor.panel_26_temperature",
+    ]
+    state = hass.states.get("sensor.panel_26_temperature")
+    assert state.state == STATE_UNKNOWN
+    assert state.name == "Panel 26 Temperature"
+    assert state.attributes[ATTR_DEVICE_CLASS] == SensorDeviceClass.TEMPERATURE
+    assert state.attributes[ATTR_UNIT_OF_MEASUREMENT] == UnitOfTemperature.CELSIUS
+    assert state.attributes["state_class"] == SensorStateClass.MEASUREMENT
+    assert state.attributes["box"] == 26
+    assert state.attributes["device_code"] == 0xFD
+    assert "samples" not in state.attributes
+
+    entity = entity_registry.async_get("sensor.panel_26_temperature")
+    assert entity.unique_id == "dynalite_device_fd_26_temperature"
+    device = device_registry.async_get(entity.device_id)
+    assert device.identifiers == {(dynalite.DOMAIN, "dynalite_device_fd_26")}
+
+
+async def test_panel_reply_updates_sensor(hass: HomeAssistant) -> None:
+    """Replies update the panel sensor; latest wins even with averaging on."""
+    _, _, notify = await setup_entry(
+        hass, [26], no_poll=[26], average_minutes=5, panels=[1, 26]
+    )
+    send_packet(notify, panel_reply(26, 21, 43))
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.panel_26_temperature").state == "21.43"
+    send_packet(notify, panel_reply(26, 0x81, 5))
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.panel_26_temperature").state == "-1.05"
+    # invalid hundredths, bad checksum, other box or device: no change anywhere
+    send_packet(notify, panel_reply(26, 22, 100))
+    bad_sum = panel_reply(26, 22, 0)
+    bad_sum[7] ^= 1
+    send_packet(notify, bad_sum)
+    send_packet(notify, panel_reply(27, 22, 0))
+    send_packet(notify, panel_reply(26, 22, 0, device_code=0x80))
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.panel_26_temperature").state == "-1.05"
+    assert hass.states.get("sensor.panel_1_temperature").state == STATE_UNKNOWN
+    assert hass.states.get("sensor.panel_27_temperature") is None
+    # the area sensor with the same number is not touched by panel replies
+    assert hass.states.get("sensor.area_26_temperature").state == STATE_UNKNOWN
+    send_packet(notify, report(26, 19, 0))
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.area_26_temperature").state == "19.0"
+    assert hass.states.get("sensor.panel_26_temperature").state == "-1.05"
+
+
+def targets(write: Mock) -> list[tuple[str, int]]:
+    """Requests sent so far as (kind, area or box), in order."""
+    result = []
+    for call in write.call_args_list:
+        msg = call.args[0].raw_msg
+        if msg[0] == 0x5C:
+            assert msg == request_panel_temperature_packet(msg[2]).raw_msg
+            result.append(("panel", msg[2]))
+        else:
+            assert msg == request_temperature_packet(msg[1]).raw_msg
+            result.append(("area", msg[1]))
+    return result
+
+
+async def test_mixed_polling_round_robin(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Polled areas and panels share one round-robin, 60 s per target."""
+    _, devices, _ = await setup_entry(
+        hass, [69, 70, 71], no_poll=[71], panels=[1, 2, 26]
+    )
+    write = devices.write_packet
+    # 2 polled areas + 3 panels = 5 targets: one request every 12 s
+    await tick(hass, freezer, 11)
+    write.assert_not_called()
+    await tick(hass, freezer, 1)
+    for _ in range(5):
+        await tick(hass, freezer, 12)
+    assert targets(write) == [
+        ("area", 69),
+        ("area", 70),
+        ("panel", 1),
+        ("panel", 2),
+        ("panel", 26),
+        ("area", 69),
+    ]
+
+
+async def test_mixed_polling_min_gap(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Many targets: never two requests within 3 s; the cycle stretches."""
+    panels = [*range(1, 7), *range(10, 20), *range(25, 32)]  # 23 boxes
+    _, devices, _ = await setup_entry(hass, [62, 63, 64], panels=panels)
+    write = devices.write_packet
+    count = 3 + len(panels)  # 26 targets: 60 / 26 < 3 s, clamped to 3 s
+    times: list[int] = []
+    for second in range(1, count * 3 + 4):  # every second, just over one cycle
+        await tick(hass, freezer, 1)
+        while len(times) < write.call_count:
+            times.append(second)
+    assert len(times) == count + 1
+    gap = MIN_REQUEST_GAP.total_seconds()
+    assert all(later - earlier >= gap for earlier, later in pairwise(times))
+    sent = targets(write)
+    assert sent[:count] == [("area", area) for area in (62, 63, 64)] + [
+        ("panel", box) for box in panels
+    ]
+    # the cycle stretches to 26 * 3 = 78 s, so each target waits over 60 s
+    assert sent[count] == ("area", 62)
+    assert times[count] - times[0] == count * gap
+
+
+async def test_panels_only_polled(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Panels are polled even with no areas configured; not while offline."""
+    _, devices, _ = await setup_entry(hass, [], panels=[26])
+    write = devices.write_packet
+    await tick(hass, freezer, 60)
+    await tick(hass, freezer, 60)
+    assert targets(write) == [("panel", 26), ("panel", 26)]
+    assert hass.states.async_entity_ids("sensor") == ["sensor.panel_26_temperature"]
+    devices.connected = False
+    await tick(hass, freezer, 60)
+    assert write.call_count == 2
+
+
+async def test_options_flow_panels(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Panels are parsed, validated, stored and applied without a restart."""
+    entry, devices, notify = await setup_entry(hass, [1], no_poll=[1])
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_TEMPERATURE_AREAS: "1", CONF_TEMPERATURE_PANELS: "0"},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {CONF_TEMPERATURE_PANELS: "invalid_panels"}
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_TEMPERATURE_AREAS: "1",
+            CONF_TEMPERATURE_NO_POLL: "1",
+            CONF_TEMPERATURE_PANELS: "1-3, 26",
+        },
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.options[CONF_TEMPERATURE_PANELS] == [1, 2, 3, 26]
+    assert sorted(hass.states.async_entity_ids("sensor")) == [
+        "sensor.area_1_temperature",
+        "sensor.panel_1_temperature",
+        "sensor.panel_26_temperature",
+        "sensor.panel_2_temperature",
+        "sensor.panel_3_temperature",
+    ]
+    send_packet(notify, panel_reply(3, 19, 99))
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.panel_3_temperature").state == "19.99"
+    # 4 panels, area 1 broadcast-only: every 15 s
+    await tick(hass, freezer, 15)
+    assert targets(devices.write_packet) == [("panel", 1)]
+
+    # the form shows the stored list; removing panels removes their sensors
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    schema_keys = {str(key): key for key in result["data_schema"].schema}
+    assert (
+        schema_keys[CONF_TEMPERATURE_PANELS].description["suggested_value"]
+        == "1, 2, 3, 26"
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_TEMPERATURE_AREAS: "1",
+            CONF_TEMPERATURE_NO_POLL: "1",
+            CONF_TEMPERATURE_PANELS: "26",
+        },
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert sorted(hass.states.async_entity_ids("sensor")) == [
+        "sensor.area_1_temperature",
+        "sensor.panel_26_temperature",
+    ]
+    send_packet(notify, panel_reply(3, 25, 0))
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.panel_3_temperature") is None
+
+    # empty: no panel sensors, nothing polled
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_TEMPERATURE_AREAS: "1", CONF_TEMPERATURE_NO_POLL: "1"}
+    )
+    await hass.async_block_till_done()
+    assert entry.options[CONF_TEMPERATURE_PANELS] == []
+    assert hass.states.async_entity_ids("sensor") == ["sensor.area_1_temperature"]
+    devices.write_packet.reset_mock()
+    await tick(hass, freezer, 120)
+    devices.write_packet.assert_not_called()
