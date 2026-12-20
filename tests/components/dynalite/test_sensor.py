@@ -12,7 +12,10 @@ import pytest
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from homeassistant.components import dynalite
-from homeassistant.components.dynalite.const import CONF_TEMPERATURE_AREAS
+from homeassistant.components.dynalite.const import (
+    CONF_TEMPERATURE_AREAS,
+    CONF_TEMPERATURE_NO_POLL,
+)
 from homeassistant.components.dynalite.temperature import (
     MIN_REQUEST_GAP,
     TemperatureReport,
@@ -102,13 +105,19 @@ def test_parse_area_list() -> None:
 
 
 async def setup_entry(
-    hass: HomeAssistant, areas: list[int], data: dict | None = None
+    hass: HomeAssistant,
+    areas: list[int],
+    data: dict | None = None,
+    no_poll: list[int] | None = None,
 ) -> tuple[MockConfigEntry, Mock, Mock]:
     """Set up an entry with a mocked library; return entry, devices, notify func."""
     entry = MockConfigEntry(
         domain=dynalite.DOMAIN,
         data={CONF_HOST: HOST, **(data or {})},
-        options={CONF_TEMPERATURE_AREAS: areas},
+        options={
+            CONF_TEMPERATURE_AREAS: areas,
+            CONF_TEMPERATURE_NO_POLL: no_poll or [],
+        },
     )
     entry.add_to_hass(hass)
     with patch(
@@ -117,6 +126,7 @@ async def setup_entry(
         devices = mock_dyn_dev.return_value
         devices.async_setup = AsyncMock(return_value=True)
         devices.connected = True
+        devices.write_packet = Mock()
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
     notify = mock_dyn_dev.call_args.kwargs["notification_func"]
@@ -184,7 +194,7 @@ async def test_no_areas_no_sensors(hass: HomeAssistant) -> None:
     send_packet(notify, report(1, 21, 0))
     await hass.async_block_till_done()
     assert hass.states.async_entity_ids("sensor") == []
-    devices._dynalite.write.assert_not_called()
+    devices.write_packet.assert_not_called()
 
 
 async def test_polling_round_robin(
@@ -192,7 +202,7 @@ async def test_polling_round_robin(
 ) -> None:
     """Polling sends the right packet, one area per interval, round-robin."""
     _, devices, _ = await setup_entry(hass, list(range(1, 41)))  # 40 areas
-    write = devices._dynalite.write
+    write = devices.write_packet
     write.assert_not_called()
 
     sent: list[int] = []
@@ -216,7 +226,7 @@ async def test_polling_interval_and_disconnect(
 ) -> None:
     """With 2 areas each is polled every 60 s; nothing is sent while offline."""
     _, devices, _ = await setup_entry(hass, [69, 70])
-    write = devices._dynalite.write
+    write = devices.write_packet
     freezer.tick(timedelta(seconds=30))
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
@@ -266,3 +276,155 @@ async def test_unload(hass: HomeAssistant) -> None:
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.NOT_LOADED
     assert hass.states.get("sensor.area_1_temperature").state == STATE_UNAVAILABLE
+
+
+async def tick(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, seconds: float
+) -> None:
+    """Advance time and let timers run."""
+    freezer.tick(timedelta(seconds=seconds))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+
+def polled(write: Mock) -> list[int]:
+    """Areas requested so far, in order."""
+    return [c.args[0].raw_msg[1] for c in write.call_args_list]
+
+
+async def test_broadcast_only_area_not_polled(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A broadcast-only area gets no requests but still updates from reports."""
+    _, devices, notify = await setup_entry(hass, [69, 70], no_poll=[70])
+    write = devices.write_packet
+    # one polled area: once per 60 s
+    await tick(hass, freezer, 30)
+    write.assert_not_called()
+    await tick(hass, freezer, 30)
+    await tick(hass, freezer, 60)
+    assert polled(write) == [69, 69]
+
+    send_packet(notify, report(70, 19, 75))
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.area_70_temperature").state == "19.75"
+
+
+async def test_all_areas_broadcast_only(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Sensors exist but nothing is sent when no area is polled."""
+    _, devices, _ = await setup_entry(hass, [1, 62], no_poll=[1, 62])
+    await tick(hass, freezer, 600)
+    devices.write_packet.assert_not_called()
+    assert len(hass.states.async_entity_ids("sensor")) == 2
+
+
+async def test_interval_follows_polled_areas(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """The round-robin interval is recomputed live over polled areas only."""
+    entry, devices, _ = await setup_entry(hass, [1])
+    write = devices.write_packet
+
+    hass.config_entries.async_update_entry(
+        entry,
+        options={CONF_TEMPERATURE_AREAS: [1, 2, 3, 4], CONF_TEMPERATURE_NO_POLL: []},
+    )
+    await hass.async_block_till_done()
+    # 4 polled areas: every 15 s
+    await tick(hass, freezer, 14)
+    write.assert_not_called()
+    await tick(hass, freezer, 1)
+    await tick(hass, freezer, 15)
+    assert polled(write) == [1, 2]
+
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            CONF_TEMPERATURE_AREAS: [1, 2, 3, 4],
+            CONF_TEMPERATURE_NO_POLL: [2, 3],
+        },
+    )
+    await hass.async_block_till_done()
+    write.reset_mock()
+    # 2 polled areas (1 and 4): every 30 s, skipping the broadcast-only ones
+    await tick(hass, freezer, 15)
+    write.assert_not_called()
+    await tick(hass, freezer, 15)
+    await tick(hass, freezer, 30)
+    assert polled(write) == [1, 4]
+
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            CONF_TEMPERATURE_AREAS: list(range(1, 31)),
+            CONF_TEMPERATURE_NO_POLL: [],
+        },
+    )
+    await hass.async_block_till_done()
+    write.reset_mock()
+    # 30 areas: 60 / 30 = 2 s, clamped to the 3 s minimum gap
+    await tick(hass, freezer, 2)
+    write.assert_not_called()
+    await tick(hass, freezer, 1)
+    assert polled(write) == [1]
+
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_TEMPERATURE_AREAS: [], CONF_TEMPERATURE_NO_POLL: []}
+    )
+    await hass.async_block_till_done()
+    write.reset_mock()
+    await tick(hass, freezer, 120)
+    write.assert_not_called()
+    assert hass.states.async_entity_ids("sensor") == []
+
+
+@pytest.mark.parametrize(
+    ("areas", "no_poll", "errors"),
+    [
+        pytest.param(
+            "1, 62", "63", {CONF_TEMPERATURE_NO_POLL: "not_subset"}, id="not_subset"
+        ),
+        pytest.param(
+            "1", "x", {CONF_TEMPERATURE_NO_POLL: "invalid_areas"}, id="bad_no_poll"
+        ),
+        pytest.param(
+            "x", "1", {CONF_TEMPERATURE_AREAS: "invalid_areas"}, id="bad_areas"
+        ),
+    ],
+)
+async def test_options_flow_validation(
+    hass: HomeAssistant, areas: str, no_poll: str, errors: dict[str, str]
+) -> None:
+    """Broadcast-only areas must parse and be a subset of the temperature areas."""
+    entry, _, _ = await setup_entry(hass, [1])
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_TEMPERATURE_AREAS: areas, CONF_TEMPERATURE_NO_POLL: no_poll},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == errors
+
+
+async def test_options_flow_saves_no_poll(hass: HomeAssistant) -> None:
+    """A valid subset is stored; an omitted field means poll everything."""
+    entry, _, _ = await setup_entry(hass, [1])
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_TEMPERATURE_AREAS: "1, 62-66, 69, 70", CONF_TEMPERATURE_NO_POLL: "1, 62"},
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_TEMPERATURE_NO_POLL] == [1, 62]
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_TEMPERATURE_AREAS: "69, 70"}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == {
+        CONF_TEMPERATURE_AREAS: [69, 70],
+        CONF_TEMPERATURE_NO_POLL: [],
+    }

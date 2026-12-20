@@ -15,7 +15,13 @@ from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
 
 from .bridge import DynaliteBridge
-from .const import CONF_TEMPERATURE_AREAS, DEFAULT_PORT, DOMAIN, LOGGER
+from .const import (
+    CONF_TEMPERATURE_AREAS,
+    CONF_TEMPERATURE_NO_POLL,
+    DEFAULT_PORT,
+    DOMAIN,
+    LOGGER,
+)
 from .convert_config import convert_config
 from .temperature import parse_area_list
 
@@ -74,22 +80,45 @@ class DynaliteOptionsFlow(OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Edit the list of areas that have a room temperature sensor."""
+        """Edit the temperature areas and which of them are broadcast-only."""
         errors: dict[str, str] = {}
         if user_input is not None:
+            areas: list[int] = []
+            no_poll: list[int] = []
             try:
                 areas = parse_area_list(user_input.get(CONF_TEMPERATURE_AREAS, ""))
             except ValueError:
                 errors[CONF_TEMPERATURE_AREAS] = "invalid_areas"
-            else:
+            try:
+                no_poll = parse_area_list(user_input.get(CONF_TEMPERATURE_NO_POLL, ""))
+            except ValueError:
+                errors[CONF_TEMPERATURE_NO_POLL] = "invalid_areas"
+            if not errors and not set(no_poll) <= set(areas):
+                errors[CONF_TEMPERATURE_NO_POLL] = "not_subset"
+            if not errors:
                 return self.async_create_entry(
-                    data={**self.config_entry.options, CONF_TEMPERATURE_AREAS: areas}
+                    data={
+                        **self.config_entry.options,
+                        CONF_TEMPERATURE_AREAS: areas,
+                        CONF_TEMPERATURE_NO_POLL: no_poll,
+                    }
                 )
-        current = ", ".join(
-            str(area)
-            for area in self.config_entry.options.get(CONF_TEMPERATURE_AREAS, [])
-        )
+            suggested = user_input
+        else:
+            options = self.config_entry.options
+            suggested = {
+                key: ", ".join(str(area) for area in options.get(key, []))
+                for key in (CONF_TEMPERATURE_AREAS, CONF_TEMPERATURE_NO_POLL)
+            }
+        # Suggested values (not defaults) so a field can be cleared.
         schema = probatio.Schema(
-            {probatio.Optional(CONF_TEMPERATURE_AREAS, default=current): cv.string}
+            {
+                probatio.Optional(CONF_TEMPERATURE_AREAS): cv.string,
+                probatio.Optional(CONF_TEMPERATURE_NO_POLL): cv.string,
+            }
         )
-        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(schema, suggested),
+            errors=errors,
+        )

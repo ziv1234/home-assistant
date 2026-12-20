@@ -32,6 +32,7 @@ CONF_ROOM_ON = "room_on"
 CONF_STOP_PRESET = "stop"
 CONF_TEMPLATE = "template"
 CONF_TEMPERATURE_AREAS = "temperature_areas"
+CONF_TEMPERATURE_NO_POLL = "temperature_no_poll"
 CONF_TILT_TIME = "tilt"
 CONF_TIME_COVER = "time_cover"
 

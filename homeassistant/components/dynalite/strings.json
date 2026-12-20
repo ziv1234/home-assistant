@@ -17,15 +17,18 @@
   },
   "options": {
     "error": {
-      "invalid_areas": "Use area numbers 1-255 separated by commas; ranges like 62-66 are allowed."
+      "invalid_areas": "Use area numbers 1-255 separated by commas; ranges like 62-66 are allowed.",
+      "not_subset": "Every broadcast-only area must also be listed under temperature areas."
     },
     "step": {
       "init": {
         "data": {
-          "temperature_areas": "Temperature areas"
+          "temperature_areas": "Temperature areas",
+          "temperature_no_poll": "Broadcast-only areas (not polled)"
         },
         "data_description": {
-          "temperature_areas": "Areas whose panels report room temperature, for example 1, 62-66, 69, 70. Leave empty for none."
+          "temperature_areas": "Areas whose panels report room temperature, for example 1, 62-66, 69, 70. Leave empty for none.",
+          "temperature_no_poll": "Areas from the list above whose panels broadcast on their own, so they are never polled. Leave empty to poll every area."
         },
         "title": "Dynalite room temperature"
       }

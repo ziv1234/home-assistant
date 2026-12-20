@@ -18,6 +18,7 @@ from .bridge import DynaliteBridge, DynaliteConfigEntry
 from .const import (
     CONF_AREA,
     CONF_TEMPERATURE_AREAS,
+    CONF_TEMPERATURE_NO_POLL,
     CONF_TEMPLATE,
     CONF_TIME_COVER,
     DOMAIN,
@@ -29,6 +30,13 @@ from .temperature import TemperatureManager
 def configured_temperature_areas(entry: DynaliteConfigEntry) -> list[int]:
     """Return the areas the user marked as having a temperature sensor."""
     return sorted({int(area) for area in entry.options.get(CONF_TEMPERATURE_AREAS, [])})
+
+
+def broadcast_only_areas(entry: DynaliteConfigEntry) -> list[int]:
+    """Return the temperature areas that must not be polled."""
+    return sorted(
+        {int(area) for area in entry.options.get(CONF_TEMPERATURE_NO_POLL, [])}
+    )
 
 
 def area_device_info(entry: DynaliteConfigEntry, area: int) -> DeviceInfo:
@@ -62,7 +70,10 @@ async def async_setup_entry(
     """Set up temperature sensors for the configured areas."""
     bridge = config_entry.runtime_data
     manager = TemperatureManager(
-        hass, bridge, configured_temperature_areas(config_entry)
+        hass,
+        bridge,
+        configured_temperature_areas(config_entry),
+        broadcast_only_areas(config_entry),
     )
     entities: dict[int, DynaliteTemperatureSensor] = {}
 
@@ -82,10 +93,12 @@ async def async_setup_entry(
 
     async def options_updated(hass: HomeAssistant, entry: DynaliteConfigEntry) -> None:
         areas = configured_temperature_areas(entry)
-        if areas == manager.areas:
+        no_poll = broadcast_only_areas(entry)
+        polled = [area for area in areas if area not in no_poll]
+        if areas == manager.areas and polled == manager.polled_areas:
             return
-        LOGGER.debug("Temperature areas changed to %s", areas)
-        manager.async_set_areas(areas)
+        LOGGER.debug("Temperature areas %s, polled %s", areas, polled)
+        manager.async_set_areas(areas, no_poll)
         ent_reg = er.async_get(hass)
         for area in [area for area in entities if area not in areas]:
             entity = entities.pop(area)

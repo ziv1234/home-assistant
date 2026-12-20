@@ -1,8 +1,8 @@
 """Room temperature support for Dynalite panels (home-only spike).
 
-Everything here is built on what dynalite_devices_lib already exposes:
-- outbound: DynetPacket + the library's raw packet writer (Dynalite.write),
-  which also handles the inter-packet delay and queueing;
+Everything here is built on what dynalite_devices_lib exposes:
+- outbound: DynetPacket + DynaliteDevices.write_packet (0.1.50+), which
+  also handles the inter-packet delay and queueing;
 - inbound: the NOTIFICATION_PACKET notification, which the bridge re-fires on
   the HA bus as the `dynalite_packet` event for every packet on the bus.
 
@@ -32,7 +32,7 @@ TEMP_KIND_ROOM = 0x0C
 TEMP_KIND_SETPOINT = 0x0D
 JOIN = 0xFF
 
-# Polling: every area is asked once per POLL_PERIOD, round-robin, but never
+# Polling: every polled area is asked once per POLL_PERIOD, round-robin, but never
 # more than one request per MIN_REQUEST_GAP across all areas.
 POLL_PERIOD = timedelta(seconds=60)
 MIN_REQUEST_GAP = timedelta(seconds=3)
@@ -103,12 +103,17 @@ class TemperatureManager:
     """Polls configured areas and dispatches room temperature reports."""
 
     def __init__(
-        self, hass: HomeAssistant, bridge: DynaliteBridge, areas: Iterable[int]
+        self,
+        hass: HomeAssistant,
+        bridge: DynaliteBridge,
+        areas: Iterable[int],
+        no_poll: Iterable[int] = (),
     ) -> None:
         """Initialize the manager."""
         self.hass = hass
         self.bridge = bridge
         self.areas: list[int] = sorted(set(areas))
+        self.polled_areas: list[int] = self._polled(no_poll)
         self.values: dict[int, float] = {}
         self._listeners: dict[int, Callable[[], None]] = {}
         self._next_index = 0
@@ -117,10 +122,14 @@ class TemperatureManager:
 
     @property
     def poll_interval(self) -> timedelta:
-        """Gap between two requests so each area is polled once per period."""
-        if not self.areas:
+        """Gap between two requests so each polled area is asked once per period."""
+        if not self.polled_areas:
             return POLL_PERIOD
-        return max(MIN_REQUEST_GAP, POLL_PERIOD / len(self.areas))
+        return max(MIN_REQUEST_GAP, POLL_PERIOD / len(self.polled_areas))
+
+    def _polled(self, no_poll: Iterable[int]) -> list[int]:
+        skip = set(no_poll)
+        return [area for area in self.areas if area not in skip]
 
     @callback
     def async_start(self) -> None:
@@ -141,9 +150,12 @@ class TemperatureManager:
             self._unsub_timer = None
 
     @callback
-    def async_set_areas(self, areas: Iterable[int]) -> None:
-        """Change the polled areas."""
+    def async_set_areas(
+        self, areas: Iterable[int], no_poll: Iterable[int] = ()
+    ) -> None:
+        """Change the configured and polled areas."""
         self.areas = sorted(set(areas))
+        self.polled_areas = self._polled(no_poll)
         for area in list(self.values):
             if area not in self.areas:
                 del self.values[area]
@@ -155,7 +167,7 @@ class TemperatureManager:
         if self._unsub_timer:
             self._unsub_timer()
             self._unsub_timer = None
-        if self.areas:
+        if self.polled_areas:
             self._unsub_timer = async_track_time_interval(
                 self.hass,
                 self._async_poll_next,
@@ -179,27 +191,21 @@ class TemperatureManager:
 
     @callback
     def _async_poll_next(self, _now: Any = None) -> None:
-        """Send one request, round-robin over the configured areas."""
-        if not self.areas:
+        """Send one request, round-robin over the polled areas."""
+        if not self.polled_areas:
             return
         if not self.bridge.dynalite_devices.connected:
             # The library queues writes while disconnected; don't build a backlog.
             return
-        area = self.areas[self._next_index % len(self.areas)]
-        self._next_index = (self._next_index + 1) % len(self.areas)
+        count = len(self.polled_areas)
+        area = self.polled_areas[self._next_index % count]
+        self._next_index = (self._next_index + 1) % count
         LOGGER.debug("Requesting room temperature for area %s", area)
         self.request(area)
 
     def request(self, area: int) -> None:
-        """Write a raw temperature request through the library's packet writer.
-
-        dynalite_devices_lib has no public raw-write on DynaliteDevices, so this
-        reaches the private Dynalite instance. Fine for a home spike; aiodynet
-        should expose this properly.
-        """
-        self.bridge.dynalite_devices._dynalite.write(  # noqa: SLF001
-            request_temperature_packet(area)
-        )
+        """Write a raw temperature request through the library."""
+        self.bridge.dynalite_devices.write_packet(request_temperature_packet(area))
 
     @callback
     def _handle_packet_event(self, event: Event) -> None:
