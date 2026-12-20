@@ -15,6 +15,22 @@
       }
     }
   },
+  "options": {
+    "error": {
+      "invalid_areas": "Use area numbers 1-255 separated by commas; ranges like 62-66 are allowed."
+    },
+    "step": {
+      "init": {
+        "data": {
+          "temperature_areas": "Temperature areas"
+        },
+        "data_description": {
+          "temperature_areas": "Areas whose panels report room temperature, for example 1, 62-66, 69, 70. Leave empty for none."
+        },
+        "title": "Dynalite room temperature"
+      }
+    }
+  },
   "services": {
     "request_area_preset": {
       "description": "Requests Dynalite to report the preset for an area.",

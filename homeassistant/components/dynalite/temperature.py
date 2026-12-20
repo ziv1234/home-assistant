@@ -1,0 +1,224 @@
+"""Room temperature support for Dynalite panels (home-only spike).
+
+Everything here is built on what dynalite_devices_lib already exposes:
+- outbound: DynetPacket + the library's raw packet writer (Dynalite.write),
+  which also handles the inter-packet delay and queueing;
+- inbound: the NOTIFICATION_PACKET notification, which the bridge re-fires on
+  the HA bus as the `dynalite_packet` event for every packet on the bus.
+
+Protocol (confirmed on the bus):
+- request:  1C <area> 0C 49 00 00 FF <chk>
+- report:   1C <area> 0C 4A <whole> <hundredths> FF <chk>  (d0 0x0D = setpoint)
+  bit 7 of <whole> is the sign.
+"""
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Any
+
+from dynalite_devices_lib.dynet import DynetPacket
+
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
+from homeassistant.helpers.event import async_track_time_interval
+
+from .bridge import DynaliteBridge
+from .const import ATTR_HOST, ATTR_PACKET, LOGGER
+
+SYNC_LOGICAL = 0x1C
+OPCODE_REQUEST_TEMP = 0x49  # REQUEST_AREA_TEMP (73) in the library's opcodes
+OPCODE_REPORT_TEMP = 0x4A
+TEMP_KIND_ROOM = 0x0C
+TEMP_KIND_SETPOINT = 0x0D
+JOIN = 0xFF
+
+# Polling: every area is asked once per POLL_PERIOD, round-robin, but never
+# more than one request per MIN_REQUEST_GAP across all areas.
+POLL_PERIOD = timedelta(seconds=60)
+MIN_REQUEST_GAP = timedelta(seconds=3)
+
+EVENT_DYNALITE_PACKET = "dynalite_packet"
+
+
+@dataclass(frozen=True)
+class TemperatureReport:
+    """A decoded temperature packet."""
+
+    area: int
+    kind: int  # TEMP_KIND_ROOM or TEMP_KIND_SETPOINT
+    value: float
+
+
+def checksum(msg: list[int]) -> int:
+    """Dynet checksum: negative sum of the first 7 bytes, as a byte."""
+    return -sum(msg[:7]) & 0xFF
+
+
+def decode_temperature(raw: Iterable[int]) -> TemperatureReport | None:
+    """Decode a raw 8-byte packet into a temperature report, or None."""
+    msg = list(raw)
+    if (
+        len(msg) != 8
+        or msg[0] != SYNC_LOGICAL
+        or msg[3] != OPCODE_REPORT_TEMP
+        or msg[7] != checksum(msg)
+    ):
+        return None
+    kind = msg[2]
+    if kind not in (TEMP_KIND_ROOM, TEMP_KIND_SETPOINT):
+        return None
+    whole = msg[4]
+    value = (whole & 0x7F) + msg[5] / 100
+    if whole & 0x80:
+        value = -value
+    return TemperatureReport(area=msg[1], kind=kind, value=round(value, 2))
+
+
+def request_temperature_packet(area: int) -> DynetPacket:
+    """Build the room-temperature request for an area (1C a 0C 49 00 00 FF chk)."""
+    return DynetPacket(
+        area=area, command=OPCODE_REQUEST_TEMP, data=[TEMP_KIND_ROOM, 0, 0]
+    )
+
+
+def parse_area_list(value: str) -> list[int]:
+    """Parse '1, 62-66, 69' into a sorted list of area numbers."""
+    areas: set[int] = set()
+    for raw_part in value.replace(" ", "").split(","):
+        if not raw_part:
+            continue
+        if "-" in raw_part:
+            low, high = (int(num) for num in raw_part.split("-", 1))
+            if low > high:
+                raise ValueError(f"bad range {raw_part}")
+            areas.update(range(low, high + 1))
+        else:
+            areas.add(int(raw_part))
+    if any(area < 1 or area > 255 for area in areas):
+        raise ValueError("areas must be 1-255")
+    return sorted(areas)
+
+
+class TemperatureManager:
+    """Polls configured areas and dispatches room temperature reports."""
+
+    def __init__(
+        self, hass: HomeAssistant, bridge: DynaliteBridge, areas: Iterable[int]
+    ) -> None:
+        """Initialize the manager."""
+        self.hass = hass
+        self.bridge = bridge
+        self.areas: list[int] = sorted(set(areas))
+        self.values: dict[int, float] = {}
+        self._listeners: dict[int, Callable[[], None]] = {}
+        self._next_index = 0
+        self._unsub_event: CALLBACK_TYPE | None = None
+        self._unsub_timer: CALLBACK_TYPE | None = None
+
+    @property
+    def poll_interval(self) -> timedelta:
+        """Gap between two requests so each area is polled once per period."""
+        if not self.areas:
+            return POLL_PERIOD
+        return max(MIN_REQUEST_GAP, POLL_PERIOD / len(self.areas))
+
+    @callback
+    def async_start(self) -> None:
+        """Start listening for packets and polling."""
+        self._unsub_event = self.hass.bus.async_listen(
+            EVENT_DYNALITE_PACKET, self._handle_packet_event
+        )
+        self._restart_timer()
+
+    @callback
+    def async_stop(self) -> None:
+        """Stop listening and polling."""
+        if self._unsub_event:
+            self._unsub_event()
+            self._unsub_event = None
+        if self._unsub_timer:
+            self._unsub_timer()
+            self._unsub_timer = None
+
+    @callback
+    def async_set_areas(self, areas: Iterable[int]) -> None:
+        """Change the polled areas."""
+        self.areas = sorted(set(areas))
+        for area in list(self.values):
+            if area not in self.areas:
+                del self.values[area]
+        self._next_index = 0
+        if self._unsub_event:  # running
+            self._restart_timer()
+
+    def _restart_timer(self) -> None:
+        if self._unsub_timer:
+            self._unsub_timer()
+            self._unsub_timer = None
+        if self.areas:
+            self._unsub_timer = async_track_time_interval(
+                self.hass,
+                self._async_poll_next,
+                self.poll_interval,
+                name="dynalite temperature poll",
+            )
+
+    @callback
+    def async_add_listener(
+        self, area: int, update: Callable[[], None]
+    ) -> CALLBACK_TYPE:
+        """Register the entity callback for an area."""
+        self._listeners[area] = update
+
+        @callback
+        def remove() -> None:
+            if self._listeners.get(area) is update:
+                del self._listeners[area]
+
+        return remove
+
+    @callback
+    def _async_poll_next(self, _now: Any = None) -> None:
+        """Send one request, round-robin over the configured areas."""
+        if not self.areas:
+            return
+        if not self.bridge.dynalite_devices.connected:
+            # The library queues writes while disconnected; don't build a backlog.
+            return
+        area = self.areas[self._next_index % len(self.areas)]
+        self._next_index = (self._next_index + 1) % len(self.areas)
+        LOGGER.debug("Requesting room temperature for area %s", area)
+        self.request(area)
+
+    def request(self, area: int) -> None:
+        """Write a raw temperature request through the library's packet writer.
+
+        dynalite_devices_lib has no public raw-write on DynaliteDevices, so this
+        reaches the private Dynalite instance. Fine for a home spike; aiodynet
+        should expose this properly.
+        """
+        self.bridge.dynalite_devices._dynalite.write(  # noqa: SLF001
+            request_temperature_packet(area)
+        )
+
+    @callback
+    def _handle_packet_event(self, event: Event) -> None:
+        if event.data.get(ATTR_HOST) != self.bridge.host:
+            return
+        report = decode_temperature(event.data.get(ATTR_PACKET, []))
+        if report is None:
+            return
+        if report.kind == TEMP_KIND_SETPOINT:
+            LOGGER.debug("Area %s setpoint %.2f (ignored)", report.area, report.value)
+            return
+        if report.area not in self.areas:
+            LOGGER.debug(
+                "Room temperature %.2f from unconfigured area %s ignored",
+                report.value,
+                report.area,
+            )
+            return
+        LOGGER.debug("Area %s room temperature %.2f", report.area, report.value)
+        self.values[report.area] = report.value
+        if listener := self._listeners.get(report.area):
+            listener()
