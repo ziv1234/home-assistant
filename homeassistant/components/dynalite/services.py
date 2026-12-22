@@ -2,9 +2,12 @@
 
 from enum import StrEnum
 
+from dynalite_devices_lib import DynetPacket
+from dynalite_devices_lib.opcodes import SyncType
 import probatio
 
 from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
 from .bridge import DynaliteBridge
@@ -16,6 +19,7 @@ class DynaliteService(StrEnum):
 
     REQUEST_AREA_PRESET = "request_area_preset"
     REQUEST_CHANNEL_LEVEL = "request_channel_level"
+    SEND_PACKET = "send_packet"
 
 
 class DynaliteServiceArgument(StrEnum):
@@ -24,6 +28,7 @@ class DynaliteServiceArgument(StrEnum):
     HOST = "host"
     AREA = "area"
     CHANNEL = "channel"
+    PACKET = "packet"
 
 
 @callback
@@ -57,6 +62,57 @@ async def _request_channel_level(service_call: ServiceCall) -> None:
         )
 
 
+def _build_packet(raw: list[int]) -> DynetPacket:
+    """Validate a raw packet and add or check its checksum."""
+    if len(raw) not in (7, 8):
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="invalid_packet_length",
+            translation_placeholders={"length": str(len(raw))},
+        )
+    for byte in raw:
+        if not 0 <= byte <= 255:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="invalid_packet_byte",
+                translation_placeholders={"byte": str(byte)},
+            )
+    if raw[0] not in (SyncType.LOGICAL.value, SyncType.DEVICE.value):
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="invalid_packet_sync",
+            translation_placeholders={"sync": str(raw[0])},
+        )
+    checksum = DynetPacket.calc_sum(raw)
+    if len(raw) == 8 and raw[7] != checksum:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="invalid_packet_checksum",
+            translation_placeholders={
+                "checksum": str(raw[7]),
+                "expected": str(checksum),
+            },
+        )
+    return DynetPacket(msg=[*raw[:7], checksum])
+
+
+async def _send_packet(service_call: ServiceCall) -> None:
+    packet = _build_packet(service_call.data[DynaliteServiceArgument.PACKET])
+    if not (bridges := _get_bridges(service_call)):
+        if host := service_call.data.get(DynaliteServiceArgument.HOST):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="gateway_not_found",
+                translation_placeholders={"host": host},
+            )
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="no_gateway_loaded",
+        )
+    for bridge in bridges:
+        bridge.dynalite_devices.write_packet(packet)
+
+
 @callback
 def async_setup_services(hass: HomeAssistant) -> None:
     """Set up the Dynalite platform."""
@@ -82,6 +138,18 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 probatio.Optional(DynaliteServiceArgument.HOST): cv.string,
                 probatio.Required(DynaliteServiceArgument.AREA): int,
                 probatio.Required(DynaliteServiceArgument.CHANNEL): int,
+            }
+        ),
+    )
+
+    hass.services.async_register(
+        DOMAIN,
+        DynaliteService.SEND_PACKET,
+        _send_packet,
+        probatio.Schema(
+            {
+                probatio.Optional(DynaliteServiceArgument.HOST): cv.string,
+                probatio.Required(DynaliteServiceArgument.PACKET): [int],
             }
         ),
     )
