@@ -1,9 +1,14 @@
 """Test Dynalite sensor."""
 
+from datetime import timedelta
 from unittest.mock import AsyncMock, Mock, patch
 
+from dynalite_devices_lib.const import EVENT_CONNECTED, EVENT_PHYSICAL_STATE
+from dynalite_devices_lib.event import DynetEvent
+from freezegun.api import FrozenDateTimeFactory
 from pytest_homeassistant.common import (
     MockConfigEntry,
+    async_fire_time_changed,
     mock_restore_cache,
     snapshot_platform,
 )
@@ -61,6 +66,74 @@ async def test_sensor_unknown_until_first_reading(
     update_func(mock_temperature_device)
     await hass.async_block_till_done()
     assert hass.states.get(ENTITY_ID).state == "20.5"
+
+
+async def test_sensor_unavailable_after_missed_polls(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Test a panel that stops replying becomes unavailable, and recovers."""
+    entry = MockConfigEntry(
+        domain=dynalite.DOMAIN,
+        data={CONF_HOST: "1.2.3.4", "temperature": {"panel": {"26": {}}}},
+    )
+    entry.add_to_hass(hass)
+    with (
+        patch("dynalite_devices_lib.dynalite.Dynalite.connect", return_value=True),
+        patch(
+            "dynalite_devices_lib.dynalite.Dynalite.request_physical_state"
+        ) as mock_request,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        dynalite_devices = entry.runtime_data.dynalite_devices
+        dynalite_devices.handle_event(DynetEvent(event_type=EVENT_CONNECTED))
+        # the first request is sent right away
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+
+        def reply(whole: int, hundredths: int) -> None:
+            dynalite_devices.handle_event(
+                DynetEvent(
+                    event_type=EVENT_PHYSICAL_STATE,
+                    data={
+                        "device_code": 0xFD,
+                        "box": 26,
+                        "state_type": 0x12,
+                        "state_value": [whole, hundredths],
+                    },
+                )
+            )
+
+        async def next_poll() -> None:
+            freezer.tick(timedelta(seconds=60))
+            async_fire_time_changed(hass)
+            await hass.async_block_till_done()
+
+        entity_id = "sensor.panel_26"
+        mock_request.assert_called_once_with(0xFD, 26, 0x12)
+        reply(21, 50)
+        await hass.async_block_till_done()
+        assert hass.states.get(entity_id).state == "21.5"
+
+        # The first request was answered, the next two are not:
+        # the last value stays
+        await next_poll()
+        await next_poll()
+        await next_poll()
+        assert mock_request.call_count == 4
+        assert hass.states.get(entity_id).state == "21.5"
+        # The third unanswered request in a row makes the panel unavailable
+        await next_poll()
+        assert mock_request.call_count == 5
+        assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+
+        # The next reply brings it back
+        reply(22, 25)
+        await hass.async_block_till_done()
+        assert hass.states.get(entity_id).state == "22.25"
+
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
 
 
 async def test_temperature_config_reaches_library(hass: HomeAssistant) -> None:
