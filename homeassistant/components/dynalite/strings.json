@@ -15,6 +15,26 @@
       }
     }
   },
+  "exceptions": {
+    "gateway_not_found": {
+      "message": "No loaded Dynalite gateway has host {host}."
+    },
+    "invalid_packet_byte": {
+      "message": "Packet byte {byte} is out of range; each byte must be 0-255."
+    },
+    "invalid_packet_checksum": {
+      "message": "Packet checksum {checksum} is wrong; expected {expected}."
+    },
+    "invalid_packet_length": {
+      "message": "Packet has {length} bytes; it must have 7 (checksum added) or 8 (checksum checked)."
+    },
+    "invalid_packet_sync": {
+      "message": "Packet sync byte {sync} is not supported; use 28 (0x1C, logical) or 92 (0x5C, device)."
+    },
+    "no_gateway_loaded": {
+      "message": "No Dynalite gateway is loaded."
+    }
+  },
   "options": {
     "error": {
       "invalid_panels": "Use box numbers 0-255 separated by commas, ranges such as 10-19 are allowed."
@@ -67,6 +87,20 @@
         }
       },
       "name": "Request channel level"
+    },
+    "send_packet": {
+      "description": "Sends a raw DyNet packet to the Dynalite network.",
+      "fields": {
+        "host": {
+          "description": "[%key:component::dynalite::services::request_area_preset::fields::host::description%]",
+          "name": "[%key:common::config_flow::data::host%]"
+        },
+        "packet": {
+          "description": "List of 7 bytes (the checksum is added) or 8 bytes (the checksum is checked), each 0-255. The first byte is the sync byte: 28 (0x1C) for logical or 92 (0x5C) for device packets.",
+          "name": "Packet"
+        }
+      },
+      "name": "Send packet"
     }
   }
 }
