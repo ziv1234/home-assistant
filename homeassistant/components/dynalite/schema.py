@@ -170,6 +170,9 @@ AREA_DATA_SCHEMA = probatio.Schema(
             probatio.Optional(CONF_STOP_PRESET): num_string,
             probatio.Optional(CONF_DURATION): probatio.Coerce(float),
             probatio.Optional(CONF_TILT_TIME): probatio.Coerce(float),
+            probatio.Optional(CONF_BASE_LINK_AREA): probatio.All(
+                byte, probatio.Range(min=1)
+            ),
         },
         validate_area,
     )

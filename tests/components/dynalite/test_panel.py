@@ -482,3 +482,94 @@ async def test_save_config_preset_levels_invalid(
     msg = await client.receive_json()
     assert not msg["success"]
     assert entry.data == {CONF_HOST: "1.2.3.4"}
+
+
+async def test_save_config_cover_base_link_area(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    """Save a time cover base link area, keep it and pass it to the library."""
+    entry = MockConfigEntry(domain=dynalite.DOMAIN, data={CONF_HOST: "1.2.3.4"})
+    entry.add_to_hass(hass)
+    with (
+        patch(
+            "homeassistant.components.dynalite.bridge.DynaliteDevices.async_setup",
+            return_value=True,
+        ),
+        patch(
+            "homeassistant.components.dynalite.bridge.DynaliteDevices.configure"
+        ) as mock_configure,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        client = await hass_ws_client(hass)
+        await client.send_json(
+            {
+                "id": 24,
+                "type": "dynalite/save-config",
+                "entry_id": entry.entry_id,
+                "config": {
+                    CONF_HOST: "1.2.3.4",
+                    "area": {
+                        "101": {
+                            "name": "Shutter",
+                            "template": "time_cover",
+                            "base_link_area": "100",
+                        },
+                        "102": {"name": "Other shutter", "template": "time_cover"},
+                    },
+                },
+            }
+        )
+        msg = await client.receive_json()
+        await hass.async_block_till_done()
+        assert msg["success"]
+        assert entry.data["area"]["101"]["base_link_area"] == 100
+        assert "base_link_area" not in entry.data["area"]["102"]
+        lib_areas = mock_configure.call_args.args[0]["area"]
+        assert lib_areas["101"]["base_link_area"] == 100
+        assert "base_link_area" not in lib_areas["102"]
+
+        await client.send_json({"id": 25, "type": "dynalite/get-config"})
+        msg = await client.receive_json()
+    assert msg["success"]
+    area = msg["result"]["config"][entry.entry_id]["area"]["101"]
+    assert area["base_link_area"] == 100
+
+
+@pytest.mark.parametrize(
+    "area_config",
+    [
+        {"name": "Room", "base_link_area": 100},
+        {"name": "Room", "template": "room", "base_link_area": 100},
+        {"name": "Shutter", "template": "time_cover", "base_link_area": 0},
+        {"name": "Shutter", "template": "time_cover", "base_link_area": 256},
+    ],
+)
+async def test_save_config_cover_base_link_area_invalid(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    area_config: dict[str, Any],
+) -> None:
+    """Reject an area base link area outside a time cover or 1-255."""
+    entry = MockConfigEntry(domain=dynalite.DOMAIN, data={CONF_HOST: "1.2.3.4"})
+    entry.add_to_hass(hass)
+    with patch(
+        "homeassistant.components.dynalite.bridge.DynaliteDevices.async_setup",
+        return_value=True,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {
+            "id": 24,
+            "type": "dynalite/save-config",
+            "entry_id": entry.entry_id,
+            "config": {CONF_HOST: "1.2.3.4", "area": {"101": area_config}},
+        }
+    )
+    msg = await client.receive_json()
+    assert not msg["success"]
+    assert entry.data == {CONF_HOST: "1.2.3.4"}

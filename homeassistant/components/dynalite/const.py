@@ -57,6 +57,7 @@ DEFAULT_TEMPLATES = {
         CONF_STOP_PRESET,
         CONF_DURATION,
         CONF_TILT_TIME,
+        CONF_BASE_LINK_AREA,
     ],
 }
 

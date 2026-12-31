@@ -110,6 +110,8 @@ def convert_area(config: dict[str, Any]) -> dict[str, Any]:
         CONF_STOP_PRESET: dyn_const.CONF_STOP_PRESET,
         CONF_DURATION: dyn_const.CONF_DURATION,
         CONF_TILT_TIME: dyn_const.CONF_TILT_TIME,
+        # Same key in dynalite-devices (time cover base link area, lib PR #73).
+        CONF_BASE_LINK_AREA: CONF_BASE_LINK_AREA,
     }
     result = convert_with_map(config, my_map)
     if CONF_CHANNEL in config:
