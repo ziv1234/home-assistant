@@ -264,3 +264,85 @@ async def test_save_config_temperature_invalid(
     msg = await client.receive_json()
     assert not msg["success"]
     assert entry.data == {CONF_HOST: "1.2.3.4"}
+
+
+async def test_save_config_base_link_area(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    """Save a channel base link area and pass it to the library."""
+    entry = MockConfigEntry(domain=dynalite.DOMAIN, data={CONF_HOST: "1.2.3.4"})
+    entry.add_to_hass(hass)
+    with (
+        patch(
+            "homeassistant.components.dynalite.bridge.DynaliteDevices.async_setup",
+            return_value=True,
+        ),
+        patch(
+            "homeassistant.components.dynalite.bridge.DynaliteDevices.configure"
+        ) as mock_configure,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        client = await hass_ws_client(hass)
+        await client.send_json(
+            {
+                "id": 24,
+                "type": "dynalite/save-config",
+                "entry_id": entry.entry_id,
+                "config": {
+                    CONF_HOST: "1.2.3.4",
+                    "area": {
+                        "2": {
+                            "name": "Kitchen",
+                            "channel": {"1": {"base_link_area": "97"}, "2": {}},
+                        }
+                    },
+                },
+            }
+        )
+        msg = await client.receive_json()
+        await hass.async_block_till_done()
+    assert msg["success"]
+    channels = entry.data["area"]["2"]["channel"]
+    assert channels["1"]["base_link_area"] == 97
+    assert "base_link_area" not in channels["2"]
+    lib_channels = mock_configure.call_args.args[0]["area"]["2"]["channel"]
+    assert lib_channels["1"]["base_link_area"] == 97
+    assert "base_link_area" not in lib_channels["2"]
+
+
+@pytest.mark.parametrize("base_link_area", [0, 256, "junk"])
+async def test_save_config_base_link_area_invalid(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, base_link_area: int | str
+) -> None:
+    """Reject a base link area outside 1-255."""
+    entry = MockConfigEntry(domain=dynalite.DOMAIN, data={CONF_HOST: "1.2.3.4"})
+    entry.add_to_hass(hass)
+    with patch(
+        "homeassistant.components.dynalite.bridge.DynaliteDevices.async_setup",
+        return_value=True,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {
+            "id": 24,
+            "type": "dynalite/save-config",
+            "entry_id": entry.entry_id,
+            "config": {
+                CONF_HOST: "1.2.3.4",
+                "area": {
+                    "2": {
+                        "name": "Kitchen",
+                        "channel": {"1": {"base_link_area": base_link_area}},
+                    }
+                },
+            },
+        }
+    )
+    msg = await client.receive_json()
+    assert not msg["success"]
+    assert entry.data == {CONF_HOST: "1.2.3.4"}

@@ -21,6 +21,7 @@ from .const import (
     CONF_ACTIVE,
     CONF_AREA,
     CONF_AUTO_DISCOVER,
+    CONF_BASE_LINK_AREA,
     CONF_CHANNEL,
     CONF_CHANNEL_COVER,
     CONF_CLOSE_PRESET,
@@ -73,6 +74,8 @@ def convert_channel(config: dict[str, Any]) -> dict[str, Any]:
         CONF_NAME: dyn_const.CONF_NAME,
         CONF_FADE: dyn_const.CONF_FADE,
         CONF_TYPE: dyn_const.CONF_CHANNEL_TYPE,
+        # Same key in dynalite-devices (base link area support, lib PR #66).
+        CONF_BASE_LINK_AREA: CONF_BASE_LINK_AREA,
     }
     return convert_with_map(config, my_map)
 

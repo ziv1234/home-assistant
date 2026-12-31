@@ -15,6 +15,7 @@ from .const import (
     CONF_ACTIVE,
     CONF_AREA,
     CONF_AUTO_DISCOVER,
+    CONF_BASE_LINK_AREA,
     CONF_CHANNEL,
     CONF_CHANNEL_COVER,
     CONF_CLOSE_PRESET,
@@ -67,6 +68,9 @@ CHANNEL_DATA_SCHEMA = probatio.Schema(
         probatio.Optional(CONF_FADE): probatio.Coerce(float),
         probatio.Optional(CONF_TYPE, default=DEFAULT_CHANNEL_TYPE): probatio.Any(
             "light", "switch"
+        ),
+        probatio.Optional(CONF_BASE_LINK_AREA): probatio.All(
+            byte, probatio.Range(min=1)
         ),
     }
 )
