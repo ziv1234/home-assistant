@@ -19,16 +19,20 @@ from .const import (
     CONF_CHANNEL,
     CONF_CHANNEL_COVER,
     CONF_CLOSE_PRESET,
+    CONF_DEFAULT_PRESET_LEVELS,
     CONF_DEVICE_CLASS,
     CONF_DEVICE_CODE,
     CONF_DURATION,
     CONF_FADE,
+    CONF_HANDLE_AREA_ZERO,
+    CONF_LEARN_PRESET_LEVELS,
     CONF_LEVEL,
     CONF_NO_DEFAULT,
     CONF_OPEN_PRESET,
     CONF_PANEL,
     CONF_POLL_TIMER,
     CONF_PRESET,
+    CONF_PRESET_LEVELS,
     CONF_ROOM_OFF,
     CONF_ROOM_ON,
     CONF_STATE_TYPE,
@@ -40,6 +44,7 @@ from .const import (
     DEFAULT_NAME,
     DEFAULT_PORT,
     DEFAULT_TEMPLATES,
+    MAX_PRESET,
 )
 
 
@@ -62,6 +67,23 @@ def byte(value: str | int) -> int:
     return result
 
 
+def preset_number(value: str | int) -> str:
+    """Test if value is a preset number (1-2048), returned as a string such as '1'."""
+    new_value = num_string(value)
+    if not 1 <= int(new_value) <= MAX_PRESET:
+        raise probatio.Invalid(f"Preset must be 1-{MAX_PRESET}")
+    return str(int(new_value))
+
+
+PRESET_LEVELS_SCHEMA = probatio.Schema(
+    {
+        preset_number: probatio.All(
+            probatio.Coerce(float), probatio.Range(min=0.0, max=1.0)
+        )
+    }
+)
+
+
 CHANNEL_DATA_SCHEMA = probatio.Schema(
     {
         probatio.Optional(CONF_NAME): cv.string,
@@ -72,6 +94,7 @@ CHANNEL_DATA_SCHEMA = probatio.Schema(
         probatio.Optional(CONF_BASE_LINK_AREA): probatio.All(
             byte, probatio.Range(min=1)
         ),
+        probatio.Optional(CONF_PRESET_LEVELS): PRESET_LEVELS_SCHEMA,
     }
 )
 
@@ -193,5 +216,8 @@ BRIDGE_SCHEMA = probatio.Schema(
         probatio.Optional(CONF_PRESET): PRESET_SCHEMA,
         probatio.Optional(CONF_TEMPLATE): TEMPLATE_SCHEMA,
         probatio.Optional(CONF_TEMPERATURE): TEMPERATURE_SCHEMA,
+        probatio.Optional(CONF_HANDLE_AREA_ZERO): cv.boolean,
+        probatio.Optional(CONF_DEFAULT_PRESET_LEVELS): cv.boolean,
+        probatio.Optional(CONF_LEARN_PRESET_LEVELS): cv.boolean,
     }
 )

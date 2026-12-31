@@ -25,16 +25,20 @@ from .const import (
     CONF_CHANNEL,
     CONF_CHANNEL_COVER,
     CONF_CLOSE_PRESET,
+    CONF_DEFAULT_PRESET_LEVELS,
     CONF_DEVICE_CLASS,
     CONF_DEVICE_CODE,
     CONF_DURATION,
     CONF_FADE,
+    CONF_HANDLE_AREA_ZERO,
+    CONF_LEARN_PRESET_LEVELS,
     CONF_LEVEL,
     CONF_NO_DEFAULT,
     CONF_OPEN_PRESET,
     CONF_PANEL,
     CONF_POLL_TIMER,
     CONF_PRESET,
+    CONF_PRESET_LEVELS,
     CONF_ROOM_OFF,
     CONF_ROOM_ON,
     CONF_STATE_TYPE,
@@ -74,8 +78,9 @@ def convert_channel(config: dict[str, Any]) -> dict[str, Any]:
         CONF_NAME: dyn_const.CONF_NAME,
         CONF_FADE: dyn_const.CONF_FADE,
         CONF_TYPE: dyn_const.CONF_CHANNEL_TYPE,
-        # Same key in dynalite-devices (base link area support, lib PR #66).
+        # Same keys in dynalite-devices (lib PRs #66 and #69).
         CONF_BASE_LINK_AREA: CONF_BASE_LINK_AREA,
+        CONF_PRESET_LEVELS: CONF_PRESET_LEVELS,
     }
     return convert_with_map(config, my_map)
 
@@ -180,6 +185,10 @@ def convert_config(config: Mapping[str, Any]) -> dict[str, Any]:
         CONF_PORT: dyn_const.CONF_PORT,
         CONF_AUTO_DISCOVER: dyn_const.CONF_AUTO_DISCOVER,
         CONF_POLL_TIMER: dyn_const.CONF_POLL_TIMER,
+        # Same keys in dynalite-devices (lib PRs #67, #70 and #71).
+        CONF_HANDLE_AREA_ZERO: CONF_HANDLE_AREA_ZERO,
+        CONF_DEFAULT_PRESET_LEVELS: CONF_DEFAULT_PRESET_LEVELS,
+        CONF_LEARN_PRESET_LEVELS: CONF_LEARN_PRESET_LEVELS,
     }
     result = convert_with_map(config, my_map)
     if CONF_AREA in config:

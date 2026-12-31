@@ -346,3 +346,139 @@ async def test_save_config_base_link_area_invalid(
     msg = await client.receive_json()
     assert not msg["success"]
     assert entry.data == {CONF_HOST: "1.2.3.4"}
+
+
+async def test_save_config_preset_levels(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    """Save channel preset levels and the preset level globals, pass them on."""
+    entry = MockConfigEntry(domain=dynalite.DOMAIN, data={CONF_HOST: "1.2.3.4"})
+    entry.add_to_hass(hass)
+    with (
+        patch(
+            "homeassistant.components.dynalite.bridge.DynaliteDevices.async_setup",
+            return_value=True,
+        ),
+        patch(
+            "homeassistant.components.dynalite.bridge.DynaliteDevices.configure"
+        ) as mock_configure,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        client = await hass_ws_client(hass)
+        await client.send_json(
+            {
+                "id": 24,
+                "type": "dynalite/save-config",
+                "entry_id": entry.entry_id,
+                "config": {
+                    CONF_HOST: "1.2.3.4",
+                    "handle_area_zero": False,
+                    "default_preset_levels": False,
+                    "learn_preset_levels": True,
+                    "area": {
+                        "2": {
+                            "name": "Kitchen",
+                            "channel": {
+                                "1": {"preset_levels": {"1": 0.9, "4": "0", "17": 1}},
+                                "2": {},
+                            },
+                        }
+                    },
+                },
+            }
+        )
+        msg = await client.receive_json()
+        await hass.async_block_till_done()
+        assert msg["success"]
+        await client.send_json({"id": 25, "type": "dynalite/get-config"})
+        get_msg = await client.receive_json()
+    panel_config = get_msg["result"]["config"][entry.entry_id]
+    assert panel_config["learn_preset_levels"] is True
+    assert panel_config["handle_area_zero"] is False
+    assert entry.data["handle_area_zero"] is False
+    assert entry.data["default_preset_levels"] is False
+    assert entry.data["learn_preset_levels"] is True
+    channels = entry.data["area"]["2"]["channel"]
+    assert channels["1"]["preset_levels"] == {"1": 0.9, "4": 0.0, "17": 1.0}
+    assert "preset_levels" not in channels["2"]
+    lib_config = mock_configure.call_args.args[0]
+    assert lib_config["handle_area_zero"] is False
+    assert lib_config["default_preset_levels"] is False
+    assert lib_config["learn_preset_levels"] is True
+    lib_channels = lib_config["area"]["2"]["channel"]
+    assert lib_channels["1"]["preset_levels"] == {"1": 0.9, "4": 0.0, "17": 1.0}
+    assert "preset_levels" not in lib_channels["2"]
+
+
+async def test_preset_level_globals_not_passed_when_unset(
+    hass: HomeAssistant,
+) -> None:
+    """Leave the library defaults when the preset level globals are not set."""
+    entry = MockConfigEntry(domain=dynalite.DOMAIN, data={CONF_HOST: "1.2.3.4"})
+    entry.add_to_hass(hass)
+    with (
+        patch(
+            "homeassistant.components.dynalite.bridge.DynaliteDevices.async_setup",
+            return_value=True,
+        ),
+        patch(
+            "homeassistant.components.dynalite.bridge.DynaliteDevices.configure"
+        ) as mock_configure,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    lib_config = mock_configure.call_args.args[0]
+    for key in ("handle_area_zero", "default_preset_levels", "learn_preset_levels"):
+        assert key not in lib_config
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"handle_area_zero": "maybe"},
+        {"default_preset_levels": "junk"},
+        {"learn_preset_levels": [True]},
+        {"area": {"2": {"name": "K", "channel": {"1": {"preset_levels": {"0": 1}}}}}},
+        {
+            "area": {
+                "2": {"name": "K", "channel": {"1": {"preset_levels": {"2049": 1}}}}
+            }
+        },
+        {"area": {"2": {"name": "K", "channel": {"1": {"preset_levels": {"x": 1}}}}}},
+        {"area": {"2": {"name": "K", "channel": {"1": {"preset_levels": {"1": 1.5}}}}}},
+        {
+            "area": {
+                "2": {"name": "K", "channel": {"1": {"preset_levels": {"1": -0.1}}}}
+            }
+        },
+        {"area": {"2": {"name": "K", "channel": {"1": {"preset_levels": {"1": "x"}}}}}},
+        {"area": {"2": {"name": "K", "channel": {"1": {"preset_levels": [1]}}}}},
+    ],
+)
+async def test_save_config_preset_levels_invalid(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, config: dict
+) -> None:
+    """Reject invalid preset levels and preset level globals."""
+    entry = MockConfigEntry(domain=dynalite.DOMAIN, data={CONF_HOST: "1.2.3.4"})
+    entry.add_to_hass(hass)
+    with patch(
+        "homeassistant.components.dynalite.bridge.DynaliteDevices.async_setup",
+        return_value=True,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {
+            "id": 24,
+            "type": "dynalite/save-config",
+            "entry_id": entry.entry_id,
+            "config": {CONF_HOST: "1.2.3.4", **config},
+        }
+    )
+    msg = await client.receive_json()
+    assert not msg["success"]
+    assert entry.data == {CONF_HOST: "1.2.3.4"}
